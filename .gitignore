@@ -4,3 +4,5 @@ zig-out/
 dist/
 test_link_file_*
 test_target_file_*
+
+.claude/settings.local.json
