@@ -722,20 +722,25 @@ def test_run_lock():
     box.new_profiles("plain")
 
     link = box.profile_path("plain", "config", "settings.json")
+    made = os.readlink(link)
+    other = os.path.join(box.home, "other-settings.json")
+    write(other, "{}")
     first = box.start("plain", case="hold")
     try:
         check("lock: the first run starts claude", wait_for(box.record + ".started"))
-        made = os.lstat(link).st_ino
+        # Point the link somewhere else. A run that remakes the links puts it back.
+        os.remove(link)
+        os.symlink(other, link)
         r = box.run("plain")
         check("lock: a second run of the same profile starts too, with no warning", r.code == 0 and r.claude is not None and r.err == "", r)
-        check("lock: the second run leaves the links alone that the first one uses", os.lstat(link).st_ino == made)
+        check("lock: the second run leaves the links alone that the first one uses", os.readlink(link) == other, os.readlink(link))
         r = box.run("delete", "plain")
         check("lock: a running profile cannot be deleted", r.code == 1 and "is running" in r.err and os.path.isdir(box.profile_path("plain")), r)
     finally:
         write(box.record + ".release", "")
     check("lock: the first run ends normally", first.wait(timeout=40) == 0)
     r = box.run("plain")
-    check("lock: the next run alone remakes the links", r.code == 0 and os.lstat(link).st_ino != made, r)
+    check("lock: the next run alone remakes the links", r.code == 0 and os.readlink(link) == made, (r, os.readlink(link)))
 
     # mcc 0.7.0 and older hold the lock alone for a whole run.
     old_mcc = os.open(box.profile_path("plain", "run.lock"), os.O_RDWR)
