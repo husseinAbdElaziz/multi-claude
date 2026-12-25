@@ -1037,7 +1037,10 @@ def test_provider_faults():
     check("faults: mcc ends with 0", r.code == 0, r)
     for name in ("line_feed_head", "odd_head"):
         check("faults: a request with a broken head (%s) gets no answer" % name.replace("_", " "), calls.get(name, {}).get("response") == "", calls.get(name))
-    check("faults: a provider answer with a bad head -> 502", calls.get("bad_head", {}).get("status") == 502 and "BadResponseHead" in error_text("bad_head"), calls.get("bad_head"))
+    # Zig's HTTP reader sees the end of this head on some CPUs only.
+    # On the others it waits for more and the answer ends. Both are a clear 502.
+    bad_head = error_text("bad_head")
+    check("faults: a provider answer with a bad head -> 502", calls.get("bad_head", {}).get("status") == 502 and ("BadResponseHead" in bad_head or "HttpRequestTruncated" in bad_head), calls.get("bad_head"))
 
     limited = calls.get("rate_limit", {})
     check("faults: a rate limit keeps its status and message", limited.get("status") == 429 and limited.get("body") == {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}, limited)
