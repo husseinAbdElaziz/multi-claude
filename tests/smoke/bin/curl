@@ -1,0 +1,40 @@
+#!/bin/sh
+# A fake curl for the smoke test. It never touches the network.
+# It plays GitHub: the "latest release" API, the install script and the files of a release.
+#
+#   SMOKE_LATEST          the version GitHub says is the newest
+#   SMOKE_API_FAIL        set it to make the version check fail (offline)
+#   SMOKE_API_HANG        set it to make the version check never answer
+#   SMOKE_DOWNLOAD_FAIL   set it to make the installer download fail
+#   SMOKE_INSTALL_EXIT    the exit code of the fake installer (default 0)
+#   SMOKE_RELEASE_DIR     a dir with the files of the fake release, for the real installer
+#
+# A test can also link to this file under the name "wget", to play a machine without curl.
+echo "${0##*/} $*" >> "${SMOKE_CURL_LOG:-/dev/null}"
+
+for arg in "$@"; do
+  case "$arg" in
+    *api.github.com*)
+      [ -n "$SMOKE_API_FAIL" ] && exit 22
+      [ -n "$SMOKE_API_HANG" ] && exec sleep 15
+      printf '{"url":"x","tag_name":"v%s","name":"release"}' "$SMOKE_LATEST"
+      exit 0 ;;
+    *install.sh*)
+      [ -n "$SMOKE_DOWNLOAD_FAIL" ] && exit 22
+      # The fake installer says one line, like the real one,
+      # and writes down what mcc asked it to install, and where.
+      printf 'echo "==> fake installer"\necho "$MCC_VERSION|$MCC_INSTALL_DIR" > "$SMOKE_INSTALLER_MARK"\nexit %s\n' "${SMOKE_INSTALL_EXIT:-0}"
+      exit 0 ;;
+    */releases/*)
+      # The real installer downloads a file of a release: `curl -fsSL <url> -o <file>`.
+      out=""
+      previous=""
+      for word in "$@"; do
+        [ "$previous" = "-o" ] && out="$word"
+        previous="$word"
+      done
+      cp "$SMOKE_RELEASE_DIR/${arg##*/}" "$out" 2>/dev/null || exit 22
+      exit 0 ;;
+  esac
+done
+exit 2

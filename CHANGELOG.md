@@ -5,6 +5,86 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-25
+
+mcc is stricter now. Where it used to guess or stay quiet, it stops and says why.
+
+### Read this first
+
+These can break a setup that worked before:
+
+1. The macOS binaries need **macOS 15 or newer**.
+2. Arguments for claude must come **after `--`**. An unknown option is an error.
+3. A `provider.json` that mcc cannot use **stops the launch**. Before, mcc quietly ran claude against Anthropic.
+4. Profile names are **exact**. `mcc Work` no longer runs `work`.
+5. `mcc ui` only works through **the link it prints**.
+
+### Added
+
+- `mcc -- <args>` and `mcc default` run the default profile.
+- `mcc help`, and `--help` after any command.
+- A warning when `settings.json` sets `ANTHROPIC_BASE_URL`. Claude Code would use that value and skip your provider.
+- `mcc ui`: the model is optional, and "Fetch Models" also works for Anthropic-style providers.
+
+### Changed
+
+#### Running claude
+
+- **Command line:** an unknown option or an extra argument is an error (exit code 2). Before, it was ignored.
+- **Profile names:** a name cannot be a command word (`new`, `ls`, ...) or start with `-`.
+- **Providers:** a `provider.json` that cannot be read, has an unknown `type`, or has an `api_url` without `http://` or `https://` stops the launch with the reason.
+- **Claude models** go to your own `ANTHROPIC_BASE_URL` when you have one (a company gateway), not always to Anthropic.
+- **Questions** (`[y/N]`) go to stderr. So `mcc work -- -p "..." > out.txt` never puts a question into your output.
+
+#### Other commands
+
+- **Update check:** after you say no, mcc asks again a day later, not on every run.
+- **`mcc ls`** is sorted and prints to stdout.
+- **`mcc uninstall`** refuses while a profile is running.
+- **Install script:** it stops when it cannot check the checksum. Before, only a wrong sum stopped it.
+- **Build:** Zig 0.17.1 (was 0.16.0).
+
+### Fixed
+
+#### Custom providers
+
+- Streaming answers arrive as the provider sends them, not in bursts. A cut-off answer is an error now, not "complete".
+- `openai_compat`: the whole prompt and all tool results are sent. Before, only the first text block was.
+- `openai_compat`: token usage is reported, and provider errors show the real reason.
+- `count_tokens` on an `anthropic_compat` provider no longer runs a real, billed completion.
+- A provider whose `model` is a Claude model (like a gateway that serves `claude-sonnet-4-6`) gets its requests now. Before, they went to Anthropic.
+
+#### Stopping mcc
+
+- The proxy lives as long as mcc: it never stays behind, and Ctrl-C does not kill it too early.
+- `kill <mcc>` or a closed terminal stops claude too. Before, claude kept running without its proxy.
+- Ctrl-Z gives the shell back, and `fg` continues mcc and claude.
+- mcc ends the way claude ended: same exit code, or same signal. So a shell loop still stops on Ctrl-C.
+
+#### Profiles
+
+- A launch no longer deletes a link you made yourself inside a profile (like `projects` on another disk).
+- `~/.multi-claude`, its `profiles` dir or a profile can be a link to another disk. Before, mcc did not list such a profile, or stopped with `NotDir`. A link that leads nowhere is a clear error now.
+- `mcc delete` and `mcc uninstall` remove only the link of linked data and say where the data still is. Before, they said "deleted" while it stayed on disk.
+- `mcc new` and `mcc delete` are safe when two run at once, or when one is stopped half way. `mcc delete` refuses a profile that is running.
+- A damaged `manifest.zon` is an error now. Before, it quietly turned an isolated profile into a shared one.
+
+#### Other commands
+
+- `mcc update`, `mcc uninstall` and the install script no longer report success when they failed.
+- The update check cannot hang a launch. It gives up after a few seconds.
+- `mcc doctor` finds a `claude` file that cannot be run, and keeps checking when the profiles dir cannot be read.
+- A question (`[y/N]`) only reads the first line. So a pasted block cannot answer "yes" by accident.
+- An error mcc has no own words for is one clear line, not a stack trace.
+
+### Security
+
+- Your `ANTHROPIC_API_KEY` and Claude login are never sent to a custom provider.
+- The provider key is not sent along on a redirect to another host, or from HTTPS to plain HTTP.
+- `mcc ui`: every call needs the token of this run. So another web page cannot read or change your provider keys.
+- `mcc ui`: config files with keys are private (mode 0600) from the start.
+- `ANTHROPIC_CUSTOM_HEADERS` you set yourself are kept.
+
 ## [0.6.1] - 2026-06-13
 
 ### Fixed
@@ -96,7 +176,13 @@ Initial release.
 
 - macOS and Linux (including WSL). Native Windows is not supported because profile sharing relies on symlinks.
 
-[Unreleased]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.6.1...v0.7.0
+[0.6.1]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.5.2...v0.6.0
+[0.5.2]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/husseinAbdElaziz/multi-claude/compare/v0.1.0...v0.2.0

@@ -1,141 +1,222 @@
 # mcc — Multi-Claude CLI
 
-Run multiple [Claude Code](https://claude.ai/code) CLI profiles on one device. Every profile shares the same config, plugins, skills, settings and memory as the default by default, but is a separate runnable instance (e.g., a different account, with its own sessions). Full isolation is opt-in.
+Use more than one [Claude Code](https://claude.ai/code) account on one machine. For example a work account and a personal one, at the same time.
 
-Built in **Zig 0.16.0** — no external dependencies, single static binary.
+- Each profile has its own login and its own sessions.
+- All profiles share your settings, plugins, skills and memory from `~/.claude`.
+- Your normal `claude` setup is never touched.
+- A profile can use another model provider (LM Studio, Ollama, OpenRouter, ...).
+
+mcc is one small binary with no dependencies.
 
 ## Install
 
-> mcc supports **macOS** and **Linux** (including **WSL**). Native Windows is not supported because profile sharing relies on symlinks.
+mcc runs on **macOS**, **Linux** and **WSL**. Native Windows is not supported, because mcc needs symlinks.
 
-### Homebrew (macOS / Linux)
+### Homebrew
 
 ```bash
 brew tap husseinAbdElaziz/tap
 brew install mcc
 ```
 
-### Install script (macOS / Linux / WSL)
+### Install script
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/husseinAbdElaziz/multi-claude/main/install.sh | bash
 ```
 
-The script downloads the right prebuilt binary for your OS/arch, verifies its checksum, and installs it to `/usr/local/bin` (or `~/.local/bin` if that isn't writable). Override with `MCC_VERSION` or `MCC_INSTALL_DIR`:
+The script picks the right binary for your machine, checks its checksum, and puts it in `/usr/local/bin` (or `~/.local/bin` when that is not writable). If the checksum cannot be checked, nothing is installed.
+
+Want another version or another place? Set `MCC_VERSION` or `MCC_INSTALL_DIR`:
 
 ```bash
 MCC_VERSION=0.1.0 MCC_INSTALL_DIR="$HOME/bin" \
   bash -c "$(curl -fsSL https://raw.githubusercontent.com/husseinAbdElaziz/multi-claude/main/install.sh)"
 ```
 
-### From source
-
-```bash
-zig build -Doptimize=ReleaseSafe
-cp zig-out/bin/mcc /usr/local/bin/
-```
-
-## Update
-
-```bash
-mcc update          # no-op if already on the latest release
-mcc update --force  # reinstall even if already current
-```
-
-Checks the latest GitHub release and, if newer than the installed version, fetches it and replaces the binary in place (reusing the install script for OS/arch detection and checksum verification). If you're already on the latest version it does nothing. If mcc was installed via Homebrew, it defers to `brew update && brew upgrade mcc`. Requires `curl` or `wget`.
-
-## Uninstall
-
-```bash
-mcc uninstall          # prompts for confirmation
-mcc uninstall --yes    # no prompt
-```
-
-This removes mcc's data directory (`~/.multi-claude`, i.e. all profiles) and the `mcc` binary. Your real `~/.claude` is never touched. If mcc was installed via Homebrew, the binary is left in place and you're directed to `brew uninstall mcc`.
-
 ## Quick Start
 
 ```bash
-# Create a shared profile (inherits settings, plugins, skills from ~/.claude)
-mcc new personal
+mcc new work     # 1. make a profile called "work"
+mcc work         # 2. run claude with it
+mcc              # your normal claude, same as before
+```
 
-# Run claude with that profile
-mcc personal
+A new profile has its own login. The first time, claude asks you to log in: use the account you want for this profile.
 
-# Create a fully isolated profile (nothing shared)
+Want a profile that shares nothing with `~/.claude`?
+
+```bash
 mcc new work --no-share
 ```
 
 ## Commands
 
-| Command                        | Description                                                     |
-| ------------------------------ | --------------------------------------------------------------- |
-| `mcc`                          | Run Claude with the **default** profile (identical to `claude`) |
-| `mcc <profile>`                | Run Claude with the specified profile                           |
-| `mcc new <profile>`            | Create a new shared profile                                     |
-| `mcc new <profile> --no-share` | Create a fully isolated profile                                 |
-| `mcc delete <profile>`         | Delete a profile (never touches default)                        |
-| `mcc ls`                       | List all profiles                                               |
-| `mcc which <profile>`          | Show the CLAUDE_CONFIG_DIR for a profile                        |
-| `mcc doctor`                   | Verify environment configuration                                |
-| `mcc ui [--port <n>]`          | Open the provider config web UI (default port 8989)             |
-| `mcc update`                   | Update mcc to the latest release (defers to brew if managed)    |
-| `mcc uninstall`                | Remove mcc's data and binary (never touches `~/.claude`)        |
+| Command                        | What it does                                             |
+| ------------------------------ | -------------------------------------------------------- |
+| `mcc`                          | Run claude with the **default** profile (same as `claude`) |
+| `mcc <profile>`                | Run claude with that profile                             |
+| `mcc new <profile>`            | Make a new profile that shares with `~/.claude`          |
+| `mcc new <profile> --no-share` | Make a profile that shares nothing                       |
+| `mcc delete <profile>`         | Delete a profile (never the default)                     |
+| `mcc ls`                       | List all profiles                                        |
+| `mcc which <profile>`          | Show the config dir of a profile                         |
+| `mcc doctor`                   | Check that everything is set up right                    |
+| `mcc ui [--port <n>]`          | Open the provider page in your browser (port 8989)       |
+| `mcc update`                   | Update mcc to the latest release                         |
+| `mcc uninstall`                | Remove mcc's data and binary (never `~/.claude`)         |
+| `mcc help`                     | Show help                                                |
 
-### Extra Arguments
+### Arguments for claude
 
-Pass arguments through to Claude using `--`:
+Put them after `--`:
 
 ```bash
-mcc personal -- --resume
+mcc work -- --resume
+mcc -- --resume            # default profile
 ```
+
+Everything before `--` is for mcc. An option or argument mcc does not know is an error, so a typo never runs the wrong thing.
 
 ### Options
 
-| Flag               | Description          |
+| Flag               | What it does         |
 | ------------------ | -------------------- |
 | `--help`, `-h`     | Show help            |
 | `--version`, `-v`  | Show version         |
-| `--verbose`, `-vv` | Enable debug logging |
+| `--verbose`, `-vv` | Show debug messages  |
 
-## Custom Providers
+## What is shared
 
-Each profile can point at a custom model endpoint via a `provider.json` file (per profile, or a global default at `~/.multi-claude/provider.json`). The easiest way to manage it is the web UI:
+The default profile is your real `~/.claude`. mcc does not touch it.
 
-```bash
-mcc ui                  # default port 8989
-mcc ui --port 9000      # custom port
-```
+Every other profile has its own config dir. Some things in it are links to `~/.claude`, the rest is private.
 
-`provider.json` fields:
+**Shared with `~/.claude`:**
 
-| Field     | Description                                                       |
-| --------- | ---------------------------------------------------------------- |
-| `api_url` | Base URL of the endpoint                                         |
-| `api_key` | API key for the endpoint                                        |
-| `model`   | Model name to request                                            |
-| `type`    | `anthropic_compat` or `openai_compat`                            |
-
-- **`anthropic_compat`** — direct base URL + API key override, no proxy required.
-- **`openai_compat`** — routes through a local proxy that translates between the Anthropic and OpenAI Chat Completions APIs, enabling LM Studio, vLLM, and other compatible endpoints.
-
-## How It Works
-
-The default profile is the real `~/.claude` — untouched by `mcc`. Non-default profiles use `CLAUDE_CONFIG_DIR` to point at a composed config directory under `~/.multi-claude/profiles/<name>/config/`.
-
-### Shared Resources (symlinked to `~/.claude`)
-
-- `settings.json` — user settings
+- `settings.json` — your settings
 - `CLAUDE.md` — global memory
 - `skills/` — global skills
-- `plugins/` — marketplaces, cache, data, indices
+- `plugins/` — plugins and marketplaces
 
-### Per-Profile Resources (private)
+**Private to each profile:**
 
-- Auth / account credentials
-- `sessions/`, `history.jsonl`, `shell-snapshots/`, `todos/`, `projects/` — live session state
+- Login and account
+- Sessions, history, todos and projects
 
-With `--no-share`, nothing is shared — the profile is fully independent.
+With `--no-share` nothing is shared. The profile stands fully alone.
+
+## Other model providers
+
+A profile can talk to another model endpoint: LM Studio, Ollama, vLLM, OpenRouter, a company gateway, and so on.
+
+1. Run `mcc ui`. It opens a page in your browser.
+2. Pick **Default (all profiles)** or one profile.
+3. Fill in the API format, the URL, the key and the model. **Fetch Models** lists the models of the provider.
+4. Save.
+5. Run `mcc <profile>` as usual.
+
+```bash
+mcc ui                  # port 8989
+mcc ui --port 9000      # another port
+```
+
+`mcc ui` prints a link like `http://127.0.0.1:8989/#token=...`. The page only works through that link, and the token is new on every run. So no other web page can get at your API keys.
+
+On a machine you share with other users: they can see the link in the process list while the browser is being opened. On Linux that can be for as long as the browser runs.
+
+### The `provider.json` file
+
+The page writes a `provider.json` file. You can also write it yourself. There is one per profile, and a global one at `~/.multi-claude/provider.json`. A profile without its own file uses the global one.
+
+| Field     | What it is                            |
+| --------- | ------------------------------------- |
+| `api_url` | Base URL of the endpoint              |
+| `api_key` | API key for the endpoint              |
+| `model`   | Model name to ask for (optional)      |
+| `type`    | `anthropic_compat` or `openai_compat` |
+
+- **`anthropic_compat`** — the endpoint speaks the Anthropic Messages API. Requests are forwarded as they are, with `api_key` sent as `Authorization: Bearer`.
+- **`openai_compat`** — the endpoint speaks the OpenAI Chat Completions API (LM Studio, Ollama, vLLM, OpenRouter, ...). Requests and answers are translated, streaming included.
+
+A file that cannot be read, has an unknown `type`, or has an `api_url` without `http://` or `https://` stops the launch with an error.
+
+### Which request goes where
+
+When a profile has a provider, `mcc` starts a small proxy on `127.0.0.1` next to `claude`. The proxy only accepts requests from that `claude` (a new secret on every run).
+
+- With a `model` set: `mcc` starts claude with `--model <model>`, and requests for that model go to the provider.
+- With no `model` set: every model that is not `claude-*` goes to the provider.
+- All other requests go where they go without `mcc`: to your own `ANTHROPIC_BASE_URL` when it is set in your shell (a company gateway), else to Anthropic.
+- Your Claude login and `ANTHROPIC_API_KEY` are never sent to the provider.
+
+### Limits
+
+- Do not set `ANTHROPIC_BASE_URL` in the `env` block of `settings.json`. Claude Code prefers that value over the proxy. `mcc` warns when it sees this.
+- `openai_compat`: images, documents and thinking blocks are not sent. The model gets a short note where an image or document was.
+- `openai_compat`: token counting is an estimate.
+
+## Update
+
+```bash
+mcc update          # does nothing when you are on the latest release
+mcc update --force  # install again anyway
+```
+
+- `mcc update` gets the latest release, checks its checksum and replaces the binary. It needs `curl` or `wget`.
+- Installed with Homebrew? Then use `brew update && brew upgrade mcc`. `mcc update` tells you so.
+- Once a day `mcc` also looks for a new release when it starts claude, and tells you. In a terminal it asks whether to update now.
+- A binary that is not called `mcc` (a copy like `mcc-dev`) is never replaced.
+
+## Uninstall
+
+```bash
+mcc uninstall          # asks first
+mcc uninstall --yes    # does not ask
+```
+
+- This removes `~/.multi-claude` (all profiles) and the `mcc` binary. Your real `~/.claude` is never touched.
+- Close all running profiles first. `mcc uninstall` refuses while one is running.
+- Installed with Homebrew? The binary stays, and mcc points you to `brew uninstall mcc`.
+- If the data cannot be removed, the binary stays, so you can run `mcc uninstall` again.
+
+## Good to know
+
+**Running**
+
+- Different profiles can run at the same time. The same profile cannot run twice.
+- Ctrl-C, Ctrl-Z and `fg` work as they do with `claude` alone. `mcc` ends with claude's exit code.
+- `kill <mcc>` or a closed terminal stops `claude` too. The proxy never outlives `mcc`.
+
+**Names**
+
+- Profile names are exact: `Work` and `work` are two names, also on a Mac.
+- `default` and mcc's command words (`new`, `ls`, ...) cannot be profile names.
+- An unknown profile fails with a "did you mean ...?" hint when a similar name exists.
+
+**Deleting**
+
+- `mcc delete` only removes the profile dir. Nothing in `~/.claude` is touched.
+- `mcc delete` refuses a profile that is running.
+- If a delete is stopped half way, `mcc doctor` says so and the same `mcc delete <name>` finishes it. Until then the name cannot be used for a new profile.
+- A profile whose `manifest.zon` cannot be read is not started. mcc does not guess whether it is shared or isolated.
+
+## Data on another disk
+
+You can keep mcc's data somewhere else with a link. Each of these can be a link to a dir in another place:
+
+- `~/.multi-claude`
+- its `profiles` dir
+- one profile
+- the `config` dir of a profile
+
+What mcc does with links:
+
+- A link that leads nowhere (the disk is not plugged in): mcc stops and says so. `mcc ls` and `mcc doctor` show it, and `mcc delete <name>` removes the link of a profile.
+- `mcc delete` and `mcc uninstall` never follow a link. Only the link is removed, and mcc tells you where the data still is.
+- A link you put in a private place yourself (for example `projects` on another disk) is kept. So is a real file or dir you put in a shared place.
+- When a disk is mounted on `~/.multi-claude`, `mcc uninstall` removes its files and the dir itself stays.
 
 ## Directory Layout
 
@@ -147,29 +228,17 @@ With `--no-share`, nothing is shared — the profile is fully independent.
   profiles/
     personal/
       manifest.zon                  # profile metadata
-      config/                       # composed CLAUDE_CONFIG_DIR
+      config/                       # the CLAUDE_CONFIG_DIR of this profile
         settings.json  -> ~/.claude/settings.json   (symlink)
         skills/        -> ~/.claude/skills           (symlink)
         plugins/       -> ~/.claude/plugins          (symlink)
         sessions/                          (private dir)
-      run.lock                         # advisory lock
+      run.lock                         # stops the same profile from running twice
 ```
-
-## Concurrency
-
-- Multiple profiles can run concurrently without clobbering each other
-- Per-profile advisory lock (`flock` on `run.lock`) prevents the same profile from running twice
-- Shared files are symlinked (read-only during runtime)
-
-## Guardrails
-
-- `default` is a reserved name — `mcc new default` and `mcc delete default` are rejected
-- `mcc delete` only removes the profile directory — shared resources in `~/.claude` are never touched
-- Running an unknown profile suggests creating it: `mcc new <profile>`
 
 ## Building
 
-Requires [Zig 0.16.0](https://ziglang.org/).
+Requires [Zig 0.17.1](https://ziglang.org/). No other dependencies.
 
 ```bash
 # Debug build
@@ -177,16 +246,22 @@ zig build
 
 # Release build
 zig build -Doptimize=ReleaseSafe
+cp zig-out/bin/mcc /usr/local/bin/
 
 # Run tests
 zig build test
+
+# Run the end-to-end test (offline, needs python3)
+zig build smoke
 ```
+
+The end-to-end test runs the real binary with a fake `claude` and a fake provider from `tests/smoke/`. It makes no real API call.
 
 ## Platform Support
 
-- **macOS**: Supported
-- **Linux**: Supported
-- **Windows**: Symlink-based sharing is not supported
+- **macOS**: Supported (the release binaries need macOS 15 or newer)
+- **Linux**: Supported (WSL too)
+- **Windows**: Not supported, because mcc needs symlinks
 
 ## License
 

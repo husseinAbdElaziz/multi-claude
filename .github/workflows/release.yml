@@ -9,8 +9,9 @@ on:
         description: "Tag to build (e.g. v0.1.0)"
         required: true
 
+# The build jobs only read the code. The release job below asks for more.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -37,20 +38,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A manual run builds the tag it was given, not the branch it was started from.
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Install Zig 0.16.0
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: "0.16.0"
+          version: "0.17.1"
 
       - name: Build ${{ matrix.asset }}
         shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.zig_target }}" -Dversion="$VERSION"
+          # A person types the tag. Only a plain version may reach the commands below.
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: '$TAG' is not a tag like v1.2.3" >&2
+            exit 1
+          fi
+          zig build -Doptimize=ReleaseSafe -Dtarget="${{ matrix.zig_target }}" -Dversion="${TAG#v}"
           mkdir -p dist
-          tar -czf "dist/${{ matrix.asset }}.tar.gz" -C zig-out/bin mcc
+          # The file in the archive belongs to root, not to the user of this build machine.
+          # GNU tar and the tar of macOS spell that differently.
+          if tar --version | grep -q GNU; then
+            owner=(--owner=0 --group=0 --numeric-owner)
+          else
+            owner=(--uid 0 --gid 0 --numeric-owner)
+          fi
+          tar -czf "dist/${{ matrix.asset }}.tar.gz" "${owner[@]}" -C zig-out/bin mcc
 
       - uses: actions/upload-artifact@v4
         with:
@@ -62,11 +78,16 @@ jobs:
     name: Publish release
     needs: build
     runs-on: ubuntu-latest
+    # Only this job creates the release.
+    permissions:
+      contents: write
     env:
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       TAP_REPO: husseinAbdElaziz/homebrew-tap
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -78,14 +99,23 @@ jobs:
           mkdir -p dist
           find artifacts -name '*.tar.gz' -exec cp {} dist/ \;
           cd dist
+          # One archive for each of the four platforms. Fewer means a build went missing.
+          if [ "$(ls *.tar.gz | wc -l)" -ne 4 ]; then
+            echo "error: expected 4 archives, found: $(ls)" >&2
+            exit 1
+          fi
           sha256sum *.tar.gz | tee SHA256SUMS
 
       - name: Generate Homebrew formula
         shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
-          ./scripts/gen-formula.sh "$VERSION" dist/SHA256SUMS > Formula/mcc.rb
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: '$TAG' is not a tag like v1.2.3" >&2
+            exit 1
+          fi
+          ./scripts/gen-formula.sh "${TAG#v}" dist/SHA256SUMS > Formula/mcc.rb
           cat Formula/mcc.rb
 
       - name: Create GitHub Release

@@ -1,91 +1,65 @@
+//! Builds the config dir that claude uses for a profile.
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const config = @import("../shared/config.zig");
 const fsx = @import("../shared/fsx.zig");
 const resources = @import("resources.zig");
+const Context = @import("../shared/context.zig").Context;
 const Log = @import("../shared/log.zig").Log;
 
-/// Compose (build / refresh) the CLAUDE_CONFIG_DIR for a profile.
-///
-/// For every entry in `resources.resources` we either:
-///   - symlink it from the default ~/.claude (shared resource, profile
-///     sharing enabled), or
-///   - create an empty directory in the profile's config dir (private
-///     resource, or profile sharing disabled).
-///
-/// Idempotent: re-running is safe. Existing symlinks are unlinked and
-/// re-created so a user changing the default ~/.claude is picked up on
-/// the next run.
-pub fn compose(allocator: Allocator, logger: Log, profile_name: []const u8, shared: bool) !void {
-    const claude_dir = try config.canonicalClaudeDir(allocator);
-    defer allocator.free(claude_dir);
-
-    const profile_config = try config.profileConfigDir(allocator, profile_name);
-    defer allocator.free(profile_config);
-
-    try composeInto(allocator, logger, claude_dir, profile_config, shared);
-
-    logger.info("composed config for profile '{s}' ({s})", .{
-        profile_name,
-        if (shared) "shared" else "isolated",
-    });
+/// Build or refresh the config dir of profile `name`. Safe to run again.
+pub fn compose(ctx: Context, name: []const u8, shared: bool) !void {
+    const config_dir = try ctx.paths.profileConfigDir(ctx.arena, name);
+    try composeInto(ctx.io, ctx.arena, ctx.log, ctx.paths.claude_dir, config_dir, shared);
+    ctx.log.debug("composed config for profile '{s}' ({s})", .{ name, modeName(shared) });
 }
 
-/// Core composition logic, factored out of `compose` so tests can drive
-/// it with arbitrary directories (no dependency on $HOME or
-/// $CLAUDE_CONFIG_DIR).
+pub fn modeName(shared: bool) []const u8 {
+    return if (shared) "shared" else "isolated";
+}
+
+/// The real work, with the dirs passed in so tests can use fake ones.
 ///
-/// For every catalog resource we decide via `resources.policy(...)`
-/// whether it should be a symlink to the default or a private dir, then
-/// do whichever is appropriate. Symlinks are only created when the source
-/// exists — we never leave dangling symlinks behind for resources the
-/// user hasn't initialized in their real ~/.claude yet.
+/// For each known resource:
+///   - shared:  a symlink into `claude_dir`, if the source is there
+///   - private: an empty dir (files are left for claude to create)
 pub fn composeInto(
+    io: Io,
     allocator: Allocator,
-    logger: Log,
+    log: Log,
     claude_dir: []const u8,
-    profile_config: []const u8,
+    config_dir: []const u8,
     shared: bool,
 ) !void {
-    // Ensure the config directory exists
-    try fsx.mkdirAll(profile_config);
+    try fsx.mkdirAll(io, config_dir);
 
-    // Walk the catalog of known claude config resources and create each
-    // one in the profile's config dir.
     for (resources.resources) |resource| {
-        const should_share = resources.policy(resource, shared);
-        // Propagate OOM. The previous `catch continue` silently dropped
-        // resources on allocation failure, leaving the profile half-composed
-        // with no diagnostic. On a GPA that is fatal anyway; surface it.
-        const target_path = try std.fmt.allocPrint(
-            allocator,
-            "{s}/{s}",
-            .{profile_config, resource.path},
-        );
-        defer allocator.free(target_path);
+        const target = try std.fs.path.join(allocator, &.{ config_dir, resource.path });
+        defer allocator.free(target);
+        const source = try std.fs.path.join(allocator, &.{ claude_dir, resource.path });
+        defer allocator.free(source);
 
-        const source_path = try std.fmt.allocPrint(
-            allocator,
-            "{s}/{s}",
-            .{claude_dir, resource.path},
-        );
-        defer allocator.free(source_path);
+        if (fsx.isSymlink(io, target)) {
+            // We make no link here, so this one is the user's own. Keep it.
+            if (!resources.policy(resource, shared)) continue;
+            // Nothing to link to, and this link works. Removing it would only lose something.
+            if (!fsx.exists(io, source) and fsx.exists(io, target)) continue;
+            // A link in a shared place is ours. Remake it below.
+            // That picks up a moved source and drops a broken link.
+            try fsx.remove(io, target);
+        } else if (fsx.exists(io, target)) {
+            // A real file or dir. It is the profile's own data. Keep it.
+            continue;
+        }
 
-        if (should_share) {
-            // Symlink to the default profile's resource
-            // Only if the source exists (don't create dangling symlinks)
-            if (fsx.exists(source_path)) {
-                // Remove existing symlink/file if it exists
-                try fsx.remove(target_path);
-                try fsx.symlinkCreate(source_path, target_path);
-                logger.debug("symlinked {s} -> {s}", .{ target_path, source_path });
+        if (resources.policy(resource, shared)) {
+            // No source yet means no link. We never leave a broken one.
+            if (fsx.exists(io, source)) {
+                try fsx.symlink(io, source, target);
+                log.debug("linked {s} -> {s}", .{ target, source });
             }
-        } else {
-            // Create a private directory or touch a file
-            if (resource.is_dir) {
-                try fsx.mkdirAll(target_path);
-            }
-            // For private files, we don't create them upfront — claude will create them on first run
+        } else if (resource.is_dir) {
+            try fsx.mkdirAll(io, target);
         }
     }
 }

@@ -1,721 +1,636 @@
-/// Local HTTP proxy that routes model requests to configured providers.
-///
-/// Routing rule:
-///   - `claude-*` models   → passthrough to api.anthropic.com (with the
-///                           user's real ANTHROPIC_API_KEY swapped in for
-///                           the secret the launcher injected)
-///   - any other model     → look up the configured provider for that
-///                           model id and forward to it, translating
-///                           request/response shape as needed
-///     - `anthropic_compat` → same shape as Anthropic Messages, just a
-///                            different base URL
-///     - `openai_compat`    → translate Anthropic Messages ↔ OpenAI Chat
-///                            Completions on the way through
-///
-/// The proxy is the `mcc __proxy__` subcommand. It's spawned by the
-/// launcher with a per-run secret in its env, and serves on a random
-/// localhost port. It also implements `/v1/models` so Claude Code can
-/// enumerate available models without ever talking to a real provider.
+//! Local HTTP proxy between Claude Code and the model providers.
+//!
+//! Where a request goes:
+//!   - the model of the configured provider → that provider
+//!     (a provider without a fixed model takes every model that is not `claude-*`)
+//!   - every other model → Anthropic, untouched
+//!     (or the server in ANTHROPIC_BASE_URL, when the user set one)
+//!       anthropic_compat: the same request, sent to another base URL
+//!       openai_compat:    translated to Chat Completions, and the answer translated back
+//!
+//! The launcher starts it as `mcc __proxy__ [profile]` with a secret in the environment.
+//! It listens on a free localhost port and prints that port on stdout.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const net = std.Io.net;
+const Header = std.http.Header;
+const Context = @import("../shared/context.zig").Context;
 const Log = @import("../shared/log.zig").Log;
-const providers_mod = @import("../provider/providers.zig");
-const translator = @import("translator.zig");
 const httpx = @import("../shared/httpx.zig");
+const jsonw = @import("../shared/jsonw.zig");
+const proc = @import("../shared/proc.zig");
+const provider_mod = @import("../provider/provider.zig");
+const providers = @import("../provider/providers.zig");
+const translator = @import("translator.zig");
 
-const ANTHROPIC_API_BASE = "https://api.anthropic.com";
-const ANTHROPIC_VERSION = "2023-06-01";
+const Request = httpx.Request;
 
-/// Top-level entry: load the providers config, listen on `port`, and
-/// handle connections in a loop. Returns on error (the launcher will
-/// notice the child died and proceed without the proxy).
-pub fn run(
-    allocator: Allocator,
-    logger: Log,
-    io: Io,
-    profile_name: []const u8,
-    port: u16,
-    anthropic_api_key: []const u8,
-    proxy_secret: []const u8,
-) !void {
-    var providers_cfg = providers_mod.load(allocator, profile_name) catch null;
-    defer if (providers_cfg) |*c| c.deinit(allocator);
+const default_anthropic_url = "https://api.anthropic.com";
+/// The launcher gives claude this address plus our port.
+pub const local_url = "http://127.0.0.1:";
+const anthropic_version = "2023-06-01";
 
-    const addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(port) };
-    var server = try net.IpAddress.listen(&addr, io, .{ .reuse_address = true });
-    defer server.deinit(io);
+/// The header that carries the per-run secret.
+/// Claude Code adds it to every request, so nothing else on this machine can use the proxy.
+pub const secret_header = "X-Mcc-Proxy-Secret";
+/// The env var the launcher uses to give the secret to the proxy.
+pub const secret_env = "MCC_PROXY_SECRET";
 
-    logger.info("proxy listening on port {d}", .{port});
+/// Anthropic accepts requests up to 32 MB.
+const max_request_body = 32 * 1024 * 1024;
+const max_response_body = 64 * 1024 * 1024;
+const max_error_body = 1024 * 1024;
+/// One line of a provider's event stream. A real one is a few KB.
+const max_stream_line = 16 * 1024 * 1024;
+/// How much we keep of an answer that should have been a stream and is not.
+const max_no_stream_text = 64 * 1024;
 
-    while (true) {
-        var stream = server.accept(io) catch |err| {
-            logger.warn("proxy accept: {}", .{err});
-            continue;
-        };
-        defer stream.close(io);
-        handleConn(allocator, io, &stream, providers_cfg, anthropic_api_key, proxy_secret, logger) catch |err| {
-            logger.warn("proxy conn: {}", .{err});
-        };
-    }
-}
+/// What Claude Code reads from an error to decide when to try again.
+const retry_headers = [_][]const u8{ "retry-after", "x-should-retry" };
 
-/// Header carrying the per-run gate secret. Kept separate from the auth header
-/// so Claude Code's real Anthropic credential passes through untouched.
-const SECRET_HEADER = "x-mcc-proxy-secret";
+/// The Claude models we always list.
+/// A `claude-*` model is sent to Anthropic, listed here or not,
+/// unless it is the model the user set for the provider.
+const claude_models = [_][]const u8{
+    "claude-opus-4-8",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
+};
 
-/// Authorize a request by checking the per-run gate secret in
-/// `SECRET_HEADER`. The launcher injects this header into every Claude
-/// Code request via `ANTHROPIC_CUSTOM_HEADERS`; any other local process
-/// (browsers, scripts) that hits the proxy port will be missing it and
-/// rejected. Returns true (open) when no secret is configured (manual
-/// `mcc __proxy__` invocation for debugging).
-fn requestAuthorized(req: *std.http.Server.Request, secret: []const u8) bool {
-    if (secret.len == 0) return true; // not configured (e.g. manual run) → no gate
-    var it = req.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, SECRET_HEADER) and constEql(h.value, secret)) return true;
+/// Request headers we never pass on.
+/// They belong to the client's connection, or we set them ourselves.
+const dropped_request_headers = [_][]const u8{
+    "host",                "content-length", "content-type", "accept-encoding",
+    "expect",              "connection",     "keep-alive",   "proxy-connection",
+    "proxy-authorization", "te",             "trailer",      "transfer-encoding",
+    "upgrade",             secret_header,
+};
+
+/// Response headers we never pass on, for the same reason.
+const dropped_response_headers = [_][]const u8{
+    "content-length",     "content-encoding", "connection",        "keep-alive",
+    "proxy-authenticate", "trailer",          "transfer-encoding", "upgrade",
+};
+
+fn isOneOf(name: []const u8, list: []const []const u8) bool {
+    for (list) |item| {
+        if (std.ascii.eqlIgnoreCase(name, item)) return true;
     }
     return false;
 }
 
-/// Constant-time string equality to avoid leaking secret length / prefix
-/// info through timing. Not a meaningful defense against a determined
-/// local attacker but cheap and correct.
-fn constEql(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
-    return diff == 0;
-}
-
-/// Handle a single HTTP connection (one or more requests, but we only
-/// service one before closing — `keep_alive = false`).
-///
-/// Routing:
-///   - GET  /v1/models               → handleModels
-///   - POST /v1/messages             → handleMessages
-///   - POST /v1/messages/count_tokens → handleMessages (same forward path)
-///   - anything else                 → 404
-fn handleConn(
-    allocator: Allocator,
-    io: Io,
-    stream: *net.Stream,
-    providers_cfg: ?providers_mod.Config,
-    anthropic_api_key: []const u8,
-    proxy_secret: []const u8,
-    logger: Log,
-) !void {
-    _ = logger;
-    var rbuf: [8192]u8 = undefined;
-    var wbuf: [65536]u8 = undefined;
-    var nr = net.Stream.Reader.init(stream.*, io, &rbuf);
-    var nw = net.Stream.Writer.init(stream.*, io, &wbuf);
-    var srv = std.http.Server.init(&nr.interface, &nw.interface);
-    var req = srv.receiveHead() catch return;
-
-    const method = req.head.method;
-    const target = req.head.target;
-    const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-    const path = target[0..path_end];
-
-    // Authenticate every request against the per-run secret. No CORS:
-    // this proxy serves Claude Code only, never a browser, so
-    // cross-origin access is denied by simply not emitting
-    // Access-Control-Allow-Origin.
-    if (!requestAuthorized(&req, proxy_secret)) {
-        try httpx.respondError(&req, .unauthorized, "unauthorized");
-        return;
+/// Load the profile's provider, listen, print the port, then serve.
+/// It ends when the launcher stops it, or when the launcher is gone.
+/// `profile == null` is the default profile.
+pub fn run(ctx: Context, profile: ?[]const u8) !void {
+    const secret = ctx.env.get(secret_env) orelse "";
+    if (secret.len == 0) {
+        return ctx.fail("the proxy is started by mcc itself ({s} is not set)", .{secret_env});
     }
 
-    if (method == .GET and std.mem.eql(u8, path, "/v1/models")) {
-        try handleModels(allocator, io, &req, providers_cfg);
-        return;
-    }
+    const provider = provider_mod.load(ctx.io, ctx.arena, ctx.paths, profile) catch |err|
+        return ctx.fail("could not read the provider config: {t}", .{err});
+    const routes: providers.Config = if (provider) |p| try .fromProvider(ctx.arena, p) else .{};
 
-    if (method == .POST and (std.mem.eql(u8, path, "/v1/messages") or
-        std.mem.eql(u8, path, "/v1/messages/count_tokens")))
-    {
-        try handleMessages(allocator, io, &req, path, providers_cfg, anthropic_api_key);
-        return;
-    }
+    var server = httpx.listenLocal(ctx.io, 0) catch |err|
+        return ctx.fail("the proxy could not listen on localhost: {t}", .{err});
+    defer server.deinit(ctx.io);
 
-    try req.respond("not found", .{ .status = .not_found, .keep_alive = false });
-}
-
-/// Handle GET /v1/models. Synthesizes an OpenAI-style `{"data": [...]}` list:
-///
-///   - the three hard-coded current Claude model ids (always available via
-///     the Anthropic passthrough)
-///   - plus, for every configured provider entry, either the provider's
-///     static model list OR the result of GET {api_url}/models when the
-///     list is empty (auto-discovery, useful for LM Studio / Ollama which
-///     expose whatever you've actually downloaded)
-fn handleModels(allocator: Allocator, io: Io, req: *std.http.Server.Request, cfg: ?providers_mod.Config) !void {
-    var out: Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    const w = &out.writer;
-
-    try w.writeAll("{\"object\":\"list\",\"data\":[");
-    var first = true;
-
-    // Standard Claude models always available
-    const claude_models = [_][]const u8{
-        "claude-opus-4-8",
-        "claude-sonnet-4-6",
-        "claude-haiku-4-5",
-    };
-    for (claude_models) |m| {
-        if (!first) try w.writeByte(',');
-        first = false;
-        try w.print("{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"anthropic\"}}", .{m});
-    }
-
-    if (cfg) |c| {
-        for (c.entries) |e| {
-            // Empty models list or sole "*" → auto-discover from provider
-            const auto_discover = e.models.len == 0 or
-                (e.models.len == 1 and std.mem.eql(u8, e.models[0], "*"));
-
-            if (auto_discover) {
-                const fetched = httpx.fetchModelIds(allocator, io, e.api_url, e.api_key) catch &.{};
-                defer {
-                    for (fetched) |m| allocator.free(m);
-                    allocator.free(fetched);
-                }
-                for (fetched) |m| {
-                    if (!first) try w.writeByte(',');
-                    first = false;
-                    try w.print("{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"{s}\"}}", .{ m, e.name });
-                }
-            } else {
-                for (e.models) |m| {
-                    if (std.mem.eql(u8, m, "*")) continue;
-                    if (!first) try w.writeByte(',');
-                    first = false;
-                    try w.print("{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"{s}\"}}", .{ m, e.name });
-                }
-            }
-        }
-    }
-
-    try w.writeAll("]}");
-    const body = try out.toOwnedSlice();
-    defer allocator.free(body);
-    try httpx.respondJson(req, body);
-}
-
-/// Handle POST /v1/messages and /v1/messages/count_tokens. This is the
-/// hot path — every Claude Code request lands here.
-///
-/// High-level flow:
-///   1. Capture client headers (auth, anything that should pass through).
-///   2. Read the request body (capped at 1 MiB).
-///   3. Parse the body once for the model + streaming flag (substring
-///      matching "stream" caused false positives in user content, so
-///      we always go through the parsed JSON).
-///   4. Route:
-///        claude-*  or no provider match → Anthropic passthrough
-///        other + provider match         → forward to provider,
-///                                          translating shape for openai_compat
-fn handleMessages(
-    allocator: Allocator,
-    io: Io,
-    req: *std.http.Server.Request,
-    path: []const u8,
-    cfg: ?providers_mod.Config,
-    anthropic_api_key: []const u8,
-) !void {
-    // Collect headers BEFORE reading body — iterateHeaders asserts
-    // received_head state. We split client headers into three buckets:
-    //   1. auth (authorization / x-api-key) → captured separately so we
-    //      can replace it with our own credential for Anthropic
-    //      passthrough, then re-inject the user's real one upstream
-    //   2. low-level transport (host, content-length, connection, etc.)
-    //      → dropped, std.http rebuilds them
-    //   3. everything else (anthropic-version, anthropic-beta, etc.)
-    //      → forwarded as-is
-    // The internal x-mcc-proxy-secret is dropped from the upstream set.
-    var client_auth_hdr: []const u8 = "";
-    var client_auth_name: []const u8 = "authorization";
-    var passthrough_headers = std.ArrayList(std.http.Header).empty;
-    defer passthrough_headers.deinit(allocator);
-    {
-        var it = req.iterateHeaders();
-        while (it.next()) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "authorization") or
-                std.ascii.eqlIgnoreCase(h.name, "x-api-key"))
-            {
-                // The client's real Anthropic credential — capture for claude-*
-                // passthrough (used when no provider key overrides it).
-                client_auth_hdr = h.value;
-                client_auth_name = h.name;
-                continue; // auth handled separately
-            }
-            // Never forward the internal gate header upstream.
-            if (std.ascii.eqlIgnoreCase(h.name, SECRET_HEADER)) continue;
-            // Drop transport-level headers; keep everything else (anthropic-version, anthropic-beta, etc.)
-            if (std.ascii.eqlIgnoreCase(h.name, "host") or
-                std.ascii.eqlIgnoreCase(h.name, "content-length") or
-                std.ascii.eqlIgnoreCase(h.name, "connection") or
-                std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) continue;
-            try passthrough_headers.append(allocator, h);
-        }
-    }
-
-    // Read request body. We use the body length advertised by the
-    // client (Content-Length) to allocate exactly that many bytes.
-    const body_len: usize = @intCast(req.head.content_length orelse 0);
-    if (body_len == 0) {
-        try httpx.respondError(req, .bad_request, "empty body");
-        return;
-    }
-    if (body_len > 1024 * 1024) {
-        // Distinguish too-large from malformed so the caller can react
-        // appropriately (e.g. split a long conversation).
-        try httpx.respondError(req, .payload_too_large, "body too large");
-        return;
-    }
-    var body_rbuf: [4096]u8 = undefined;
-    var body_reader = req.readerExpectNone(&body_rbuf);
-    const body = try body_reader.readAlloc(allocator, body_len);
-    defer allocator.free(body);
-
-    // Parse the body once. extractModel/isStreaming pull their fields out of
-    // the same parse; doing it twice was both redundant and prone to
-    // substring-matching user content (a message body containing the literal
-    // `"stream":true` would have toggled streaming on by accident).
-    const parsed_body = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch null;
-    defer if (parsed_body) |p| p.deinit();
-
-    // extractModel always returns an owned string, even on parse failure (it
-    // dupes the default in that case), so the caller can safely free.
-    const model = try extractModel(allocator, parsed_body);
-    defer allocator.free(model);
-
-    const is_streaming = streamingFromParsed(parsed_body);
-
-    // Route: claude-* → Anthropic passthrough; others → configured provider
-    const is_claude = std.mem.startsWith(u8, model, "claude-");
-    const provider: ?*const providers_mod.ProviderEntry = if (!is_claude) blk: {
-        if (cfg) |*c| break :blk c.findProvider(model);
-        break :blk null;
-    } else null;
-
-    if (is_claude or provider == null) {
-        // Anthropic passthrough (real Anthropic models, or requests for
-        // a model we don't have a provider configured for)
-        try forwardToAnthropic(allocator, io, req, path, body, anthropic_api_key, client_auth_hdr, client_auth_name, passthrough_headers.items, model, is_streaming);
-    } else {
-        const p = provider.?;
-        // Claude Code may prepend routing prefixes (e.g. "anthropic/lmstudio/")
-        // to the model id. Rewrite the body to the configured bare id before
-        // forwarding; keep the original `model` for response echo so Claude Code
-        // sees back the id it asked for.
-        const upstream_model = p.resolveModel(model);
-        const fwd_body: []const u8 = if (!std.mem.eql(u8, upstream_model, model))
-            bodyWithModel(allocator, body, upstream_model) catch body
-        else
-            body;
-        defer if (fwd_body.ptr != body.ptr) allocator.free(fwd_body);
-        switch (p.provider_type) {
-            .anthropic_compat => {
-                const key = p.api_key orelse anthropic_api_key;
-                try forwardToAnthropicCompat(allocator, io, req, p.api_url, fwd_body, key, model, is_streaming);
-            },
-            .openai_compat => {
-                const key = p.api_key orelse "";
-                try forwardToOpenAICompat(allocator, io, req, p.api_url, fwd_body, key, model, is_streaming);
-            },
-        }
-    }
-}
-
-/// Forward a request to api.anthropic.com.
-///
-/// Auth decision:
-///   - If `api_key` is non-empty (the launcher passed a real key), use
-///     it as `x-api-key` (server-to-server API key auth).
-///   - Otherwise, pass through whatever auth header the client sent
-///     (typically an OAuth bearer token from claude.ai).
-///
-/// All other client headers (anthropic-version, anthropic-beta, custom
-/// plugin headers, etc.) are forwarded as-is so behavior matches a
-/// direct call to Anthropic.
-fn forwardToAnthropic(
-    allocator: Allocator,
-    io: Io,
-    req: *std.http.Server.Request,
-    path: []const u8,
-    body: []const u8,
-    api_key: []const u8,
-    client_auth_hdr: []const u8,
-    client_auth_name: []const u8,
-    passthrough: []const std.http.Header,
-    model: []const u8,
-    is_streaming: bool,
-) !void {
-    const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ ANTHROPIC_API_BASE, path });
-    defer allocator.free(url);
-
-    const auth_name = if (api_key.len > 0) "x-api-key" else client_auth_name;
-    const auth_val = if (api_key.len > 0) api_key else client_auth_hdr;
-
-    // Build headers: auth + all passthrough headers from client (preserves anthropic-version, anthropic-beta, etc.)
-    const hdrs = try allocator.alloc(std.http.Header, 1 + passthrough.len);
-    defer allocator.free(hdrs);
-    hdrs[0] = .{ .name = auth_name, .value = auth_val };
-    @memcpy(hdrs[1..], passthrough);
-
-    try forwardPassthrough(allocator, io, req, url, body, hdrs, model, is_streaming, false);
-}
-
-/// Forward a request to a non-Anthropic provider that still speaks the
-/// Anthropic Messages shape (OpenRouter, Anthropic-format proxies). Same
-/// body, different base URL, with `Authorization: Bearer <key>` instead
-/// of `x-api-key`. The anthropic-version header is set explicitly
-/// because the provider may not default to the same version as
-/// api.anthropic.com.
-fn forwardToAnthropicCompat(
-    allocator: Allocator,
-    io: Io,
-    req: *std.http.Server.Request,
-    api_url: []const u8,
-    body: []const u8,
-    api_key: []const u8,
-    model: []const u8,
-    is_streaming: bool,
-) !void {
-    const url = try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{std.mem.trimEnd(u8, api_url, "/")});
-    defer allocator.free(url);
-    const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key});
-    defer allocator.free(auth);
-
-    try forwardPassthrough(allocator, io, req, url, body, &.{
-        .{ .name = "authorization", .value = auth },
-        .{ .name = "anthropic-version", .value = ANTHROPIC_VERSION },
-        .{ .name = "content-type", .value = "application/json" },
-    }, model, is_streaming, false);
-}
-
-/// Translate a request into OpenAI Chat Completions shape, forward it,
-/// and translate the response back to Anthropic shape on the way out.
-/// Streaming responses are translated incrementally via
-/// `translator.translateChunk` so the SSE frames stay well-formed.
-fn forwardToOpenAICompat(
-    allocator: Allocator,
-    io: Io,
-    req: *std.http.Server.Request,
-    api_url: []const u8,
-    body: []const u8,
-    api_key: []const u8,
-    model: []const u8,
-    is_streaming: bool,
-) !void {
-    const url = try std.fmt.allocPrint(allocator, "{s}/chat/completions", .{std.mem.trimEnd(u8, api_url, "/")});
-    defer allocator.free(url);
-    const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{api_key});
-    defer allocator.free(auth);
-
-    const openai_body = translator.anthropicToOpenAI(allocator, body) catch {
-        try httpx.respondError(req, .bad_request, "translation failed");
-        return;
-    };
-    defer allocator.free(openai_body);
-
-    try forwardPassthrough(allocator, io, req, url, openai_body, &.{
-        .{ .name = "authorization", .value = auth },
-        .{ .name = "content-type", .value = "application/json" },
-    }, model, is_streaming, true);
-}
-
-/// Core HTTP forwarding logic. Handles three responsibilities that are
-/// the same regardless of which upstream we're talking to:
-///   1. POST the body, manually following up to 3 redirects (the std
-///      client can't follow once the body has been streamed).
-///   2. Decompress the response if the upstream used content-encoding
-///      (gzip/br/zstd) so we can inspect / translate the body.
-///   3. Stream or buffer the response back to the client, applying
-///      OpenAI→Anthropic SSE translation when `do_translate` is set.
-fn forwardPassthrough(
-    allocator: Allocator,
-    io: Io,
-    req: *std.http.Server.Request,
-    url: []const u8,
-    body: []const u8,
-    headers: []const std.http.Header,
-    model: []const u8,
-    is_streaming: bool,
-    do_translate: bool,
-) !void {
-    var client = httpx.newClient(allocator, io);
+    // One client for all requests, so the root certificates are loaded only once.
+    var client = httpx.newClient(ctx.gpa, ctx.io);
     defer client.deinit();
 
-    // Forward the POST, following up to 3 redirects ourselves. ngrok
-    // and many gateways answer a plain-HTTP api_url with a 307 to
-    // HTTPS. std.http.Client can't follow that once the body has been
-    // streamed — it returns error.RedirectRequiresResend — so we
-    // replay the in-memory body to the new URL each hop.
-    var current_url: []const u8 = url;
-    var url_buf: ?[]u8 = null;
-    defer if (url_buf) |b| allocator.free(b);
+    const anthropic_url = anthropicUrl(ctx.env.get("ANTHROPIC_BASE_URL") orelse "");
+    ctx.log.debug("claude models go to {s}", .{anthropic_url});
 
-    var upstream: std.http.Client.Request = undefined;
-    var response: std.http.Client.Response = undefined;
-    var hops: u8 = 0;
-    while (true) {
-        const uri = std.Uri.parse(current_url) catch {
-            try httpx.respondError(req, .bad_request, "bad url");
-            return;
-        };
-        upstream = client.request(.POST, uri, .{
-            .extra_headers = headers,
-            .keep_alive = false,
-            .redirect_behavior = .unhandled,
-            .headers = .{ .accept_encoding = .{ .override = "identity" } },
-        }) catch {
-            try httpx.respondError(req, .bad_gateway, "upstream connect failed");
-            return;
-        };
+    const anthropic_api_key = ctx.env.get("ANTHROPIC_API_KEY") orelse "";
+    const proxy: Proxy = .{
+        .log = ctx.log,
+        .client = &client,
+        .routes = routes,
+        .anthropic_url = anthropic_url,
+        .anthropic_api_key = if (anthropic_api_key.len > 0) anthropic_api_key else null,
+        .secret = secret,
+    };
 
-        upstream.transfer_encoding = .{ .content_length = body.len };
-        var bw = upstream.sendBodyUnflushed(&.{}) catch {
-            upstream.deinit();
-            try httpx.respondError(req, .bad_gateway, "upstream send failed");
-            return;
-        };
-        bw.writer.writeAll(body) catch {
-            upstream.deinit();
-            try httpx.respondError(req, .bad_gateway, "upstream write failed");
-            return;
-        };
-        bw.end() catch {};
-        if (upstream.connection) |conn| conn.flush() catch {};
+    // claude can still need us while it shuts down after Ctrl-C or a closed terminal.
+    // So those do not stop us. The launcher does, or its end does (see below).
+    proc.ignoreTerminalSignals();
 
-        var redir_buf: [8192]u8 = undefined;
-        response = upstream.receiveHead(&redir_buf) catch {
-            upstream.deinit();
-            try httpx.respondError(req, .bad_gateway, "upstream response failed");
-            return;
-        };
+    // The launcher waits for this line to learn the port.
+    ctx.print("{d}\n", .{httpx.boundPort(&server)});
 
-        if (response.head.status.class() == .redirect and hops < 3) {
-            if (response.head.location) |loc| {
-                const next = resolveLocation(allocator, current_url, loc) catch {
-                    // Malformed redirect (e.g. relative Location on a base
-                    // URL with no authority). Don't leak the 3xx to the
-                    // client — surface it as a gateway error.
-                    upstream.deinit();
-                    try httpx.respondError(req, .bad_gateway, "bad upstream redirect");
-                    return;
-                };
-                if (url_buf) |b| allocator.free(b);
-                url_buf = next;
-                current_url = next;
-                hops += 1;
-                upstream.deinit();
-                continue;
-            }
-        }
-        break;
-    }
-    defer upstream.deinit();
+    var watcher: ?Io.Future(void) = ctx.io.concurrent(exitWhenLauncherIsGone, .{ctx.io}) catch null;
+    defer if (watcher) |*w| w.cancel(ctx.io);
 
-    const status: std.http.Status = @enumFromInt(@intFromEnum(response.head.status));
-
-    // Build a reader that transparently decompresses if the upstream
-    // used content-encoding. Some gateways gzip responses even when the
-    // client didn't ask for it, and we need to see the plaintext body
-    // for the translation step below.
-    const ce = response.head.content_encoding;
-    const decompress_buf_len = ce.minBufferCapacity();
-    const decompress_buf = if (decompress_buf_len > 0)
-        try allocator.alloc(u8, decompress_buf_len)
-    else
-        try allocator.alloc(u8, 0);
-    defer allocator.free(decompress_buf);
-    var decompress: std.http.Decompress = undefined;
-    var tbuf: [8192]u8 = undefined;
-    const rdr = if (decompress_buf_len > 0)
-        response.readerDecompressing(&tbuf, &decompress, decompress_buf)
-    else
-        response.reader(&tbuf);
-
-    if (is_streaming and !do_translate) {
-        // Pure SSE passthrough
-        var stream_buf: [512]u8 = undefined;
-        var sbw = try req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = status,
-                .keep_alive = false,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "text/event-stream" },
-                    .{ .name = "cache-control", .value = "no-cache" },
-                },
-            },
-        });
-        var chunk: [4096]u8 = undefined;
-        while (true) {
-            const n = rdr.readSliceShort(&chunk) catch break;
-            if (n == 0) break;
-            sbw.writer.writeAll(chunk[0..n]) catch break;
-            sbw.flush() catch break;
-        }
-        sbw.end() catch {};
-        return;
-    }
-
-    if (is_streaming and do_translate) {
-        // OpenAI SSE → Anthropic SSE translation
-        var stream_buf: [512]u8 = undefined;
-        var sbw = try req.respondStreaming(&stream_buf, .{
-            .respond_options = .{
-                .status = status,
-                .keep_alive = false,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "text/event-stream" },
-                    .{ .name = "cache-control", .value = "no-cache" },
-                },
-            },
-        });
-
-        var state = translator.StreamState{};
-        var line_buf: [8192]u8 = undefined;
-        var line_len: usize = 0;
-
-        // Read in 4 KiB chunks and split on '\n'. The previous version
-        // read one byte at a time, which was a syscall per byte and a
-        // major perf hazard for long OpenAI→Anthropic SSE translations.
-        // The line-state machine is the same: any partial line is
-        // preserved in `line_buf` and prefixed onto the next chunk.
-        var chunk: [4096]u8 = undefined;
-        while (true) {
-            const n = rdr.readSliceShort(&chunk) catch break;
-            if (n == 0) break;
-            for (chunk[0..n]) |c| {
-                if (c == '\n') {
-                    const line = line_buf[0..line_len];
-                    line_len = 0;
-                    // Parse "data: ..." lines
-                    if (std.mem.startsWith(u8, line, "data: ")) {
-                        const data = line[6..];
-                        const translated = translator.translateChunk(
-                            allocator, data, &state, "msg_proxy", model,
-                        ) catch null;
-                        if (translated) |t| {
-                            defer allocator.free(t);
-                            sbw.writer.writeAll(t) catch break;
-                            sbw.flush() catch break;
-                        }
-                    }
-                } else if (c != '\r') {
-                    if (line_len < line_buf.len - 1) {
-                        line_buf[line_len] = c;
-                        line_len += 1;
-                    }
-                }
-            }
-        }
-        sbw.end() catch {};
-        return;
-    }
-
-    // Non-streaming: collect full response body
-    var resp_out: Io.Writer.Allocating = .init(allocator);
-    defer resp_out.deinit();
-    _ = rdr.streamRemaining(&resp_out.writer) catch 0;
-    const resp_body = try resp_out.toOwnedSlice();
-    defer allocator.free(resp_body);
-
-    if (do_translate and status == .ok) {
-        const anthropic_body = translator.openAIToAnthropic(allocator, resp_body, model) catch resp_body;
-        defer if (anthropic_body.ptr != resp_body.ptr) allocator.free(anthropic_body);
-        try httpx.respondJsonStatus(req, status, anthropic_body);
-    } else {
-        try httpx.respondJsonStatus(req, status, resp_body);
-    }
+    try httpx.serve(Proxy, &proxy, ctx.io, ctx.gpa, ctx.log, &server);
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
+/// Our stdin is a pipe from the launcher, and the launcher never writes to it.
+/// So it ends only when the launcher is gone: closed, crashed or killed.
+/// Then nobody is left to stop us, and we stop ourselves.
+fn exitWhenLauncherIsGone(io: Io) void {
+    const stdin = Io.File.stdin();
+    // Started by hand, stdin is a terminal or a file. Then there is nothing to watch.
+    const stat = stdin.stat(io) catch return;
+    if (stat.kind != .named_pipe) return;
 
-/// Resolve a redirect Location against the request URL. Absolute URLs are used
-/// as-is; relative ones are joined to the original scheme+authority. Caller frees.
-fn resolveLocation(allocator: Allocator, base: []const u8, loc: []const u8) ![]u8 {
-    if (std.mem.startsWith(u8, loc, "http://") or std.mem.startsWith(u8, loc, "https://"))
-        return allocator.dupe(u8, loc);
-    const scheme_end = std.mem.indexOf(u8, base, "://") orelse return error.BadRedirect;
-    const auth_start = scheme_end + 3;
-    const path_start = std.mem.indexOfScalarPos(u8, base, auth_start, '/') orelse base.len;
-    const origin = base[0..path_start];
-    return if (loc.len > 0 and loc[0] == '/')
-        std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, loc })
-    else
-        std.fmt.allocPrint(allocator, "{s}/{s}", .{ origin, loc });
+    var buffer: [64]u8 = undefined;
+    var reader = stdin.readerStreaming(io, &buffer);
+    _ = reader.interface.discardRemaining() catch return;
+    // Not a normal return: a request that hangs could keep us alive for ever.
+    std.process.exit(0);
 }
 
-/// Re-emit an Anthropic request body with the `model` field replaced.
-///
-/// NOTE: The `defer parsed.deinit()` is intentional and load-bearing. The
-/// new `model` string is stored in the parse arena, so it is only valid
-/// until the arena is deinited. `Stringify.valueAlloc` must run *before*
-/// the defer fires — it copies the string into the returned owned slice,
-/// which is then independent of the arena. Don't insert an early `return`
-/// between the `put` and the `valueAlloc` call or hoist the defer.
-pub fn bodyWithModel(allocator: Allocator, body: []const u8, new_model: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidRequest;
-    try parsed.value.object.put(parsed.arena.allocator(), "model", .{ .string = new_model });
-    return std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+/// Where Claude models go. No slash at the end.
+/// That is where Claude Code would send them without us:
+/// the user's own ANTHROPIC_BASE_URL (like a company gateway), else Anthropic.
+fn anthropicUrl(own_base_url: []const u8) []const u8 {
+    const url = std.mem.trimEnd(u8, std.mem.trim(u8, own_base_url, " "), "/");
+    return if (url.len > 0) url else default_anthropic_url;
 }
 
-/// Always returns an owned string so the caller can safely `allocator.free`
-/// the result regardless of whether the body parsed successfully. Returning
-/// a mix of owned and static-literal strings here caused a latent crash
-/// whenever a future caller added a `defer allocator.free(model)`.
-pub fn extractModel(allocator: Allocator, parsed: ?std.json.Parsed(std.json.Value)) ![]u8 {
-    const default_model = "claude-sonnet-4-6";
-    const p = parsed orelse return allocator.dupe(u8, default_model);
-    if (p.value != .object) return allocator.dupe(u8, default_model);
-    const m = p.value.object.get("model") orelse return allocator.dupe(u8, default_model);
-    if (m != .string) return allocator.dupe(u8, default_model);
-    return try allocator.dupe(u8, m.string);
-}
-
-/// Read the top-level `"stream":true` boolean off an already-parsed body. The
-/// old `isStreaming` did naive substring matching and would falsely trigger
-/// on user message content that happened to contain the literal `"stream":true`.
-pub fn streamingFromParsed(parsed: ?std.json.Parsed(std.json.Value)) bool {
-    const p = parsed orelse return false;
-    if (p.value != .object) return false;
-    const v = p.value.object.get("stream") orelse return false;
-    return v == .bool and v.bool;
-}
-
-/// Find a free local TCP port. We start at 49152 (the start of the
-/// IANA dynamic/private port range) and scan upward, returning as soon
-/// as a port accepts a connection. The race between this returning and
-/// the proxy actually binding is small enough that a 200 ms sleep in
-/// the launcher covers it in practice.
-pub fn findFreePort(io: Io) !u16 {
-    var port: u16 = 49152;
-    while (port < 65535) : (port += 1) {
-        const addr = net.IpAddress{ .ip4 = net.Ip4Address.loopback(port) };
-        var srv = net.IpAddress.listen(&addr, io, .{}) catch continue;
-        srv.deinit(io);
-        return port;
-    }
-    return error.NoFreePort;
-}
-
-/// Generate the per-run gate secret. The launcher injects this as
-/// `ANTHROPIC_API_KEY` (so every Claude Code request carries it
-/// indirectly) and the proxy requires it via the custom
-/// `x-mcc-proxy-secret` header. 24 bytes of secure randomness → 192
-/// bits of entropy, more than enough for a localhost-only gate.
+/// A new random secret for one run.
 pub fn generateSecret(allocator: Allocator, io: Io) ![]u8 {
     var raw: [24]u8 = undefined;
     try io.randomSecure(&raw);
-    return std.fmt.allocPrint(allocator, "mcc-proxy-{x}", .{&raw});
+    return allocator.print("mcc-proxy-{x}", .{&raw});
+}
+
+/// The two fields of a Messages request that decide where it goes.
+pub const RequestInfo = struct {
+    model: ?[]const u8 = null,
+    stream: bool = false,
+
+    /// Null for a body that is not a JSON object. Then we cannot know where it should go.
+    /// A field of the wrong kind counts as not set.
+    pub fn parse(arena: Allocator, body: []const u8) ?RequestInfo {
+        const Fields = struct { model: std.json.Value = .null, stream: std.json.Value = .null };
+        // Only these two fields are kept. The rest of the body is skipped, not stored.
+        const fields = std.json.parseFromSliceLeaky(Fields, arena, body, .{
+            .ignore_unknown_fields = true,
+            .duplicate_field_behavior = .use_last,
+        }) catch return null;
+        return .{
+            .model = if (fields.model == .string) fields.model.string else null,
+            .stream = fields.stream == .bool and fields.stream.bool,
+        };
+    }
+};
+
+const unreadable_request = "mcc could not read the request: the body is not a JSON object, or is nested too deep";
+
+/// The same request body, with another `model`. The caller frees the result.
+pub fn bodyWithModel(allocator: Allocator, body: []const u8, new_model: []const u8) ![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var root = try jsonw.parse(arena, body);
+    if (root != .object) return error.InvalidRequest;
+    try root.object.put(arena, "model", .{ .string = new_model });
+    return std.json.Stringify.valueAlloc(allocator, root, .{});
+}
+
+/// A rough token count for providers that cannot count: about 4 bytes per token.
+pub fn estimateTokens(body: []const u8) usize {
+    return (body.len + 3) / 4;
+}
+
+/// How the upstream answer goes back to Claude Code.
+const Reply = union(enum) {
+    /// Untouched: same status, same headers, same body.
+    as_is,
+    /// The provider answered in OpenAI's format. Translate it back.
+    translate: struct {
+        /// The model id Claude Code asked for.
+        model: []const u8,
+        stream: bool,
+    },
+};
+
+/// The parts of the client's headers we use.
+const Inbound = struct {
+    /// The client's own credentials (`authorization`, `x-api-key`), as sent.
+    auth: []const Header,
+    /// Headers that are safe to pass on, like `anthropic-version` and `anthropic-beta`.
+    passthrough: []const Header,
+    user_agent: ?[]const u8,
+
+    /// Copies the headers. Call it before reading the body.
+    fn collect(arena: Allocator, request: *const Request) !Inbound {
+        var auth: std.ArrayList(Header) = .empty;
+        var passthrough: std.ArrayList(Header) = .empty;
+        var user_agent: ?[]const u8 = null;
+
+        var it = request.iterateHeaders();
+        while (it.next()) |h| {
+            if (h.name.len == 0 or isOneOf(h.name, &dropped_request_headers)) continue;
+            const copy: Header = .{
+                .name = try arena.dupe(u8, h.name),
+                .value = try arena.dupe(u8, h.value),
+            };
+            if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) {
+                user_agent = copy.value;
+            } else if (isOneOf(h.name, &.{ "authorization", "x-api-key" })) {
+                try auth.append(arena, copy);
+            } else {
+                try passthrough.append(arena, copy);
+            }
+        }
+        return .{ .auth = auth.items, .passthrough = passthrough.items, .user_agent = user_agent };
+    }
+};
+
+pub const Proxy = struct {
+    log: Log,
+    /// Shared by all requests. Opening connections on it is thread-safe.
+    client: *std.http.Client,
+    routes: providers.Config,
+    /// Where Claude models go. No slash at the end.
+    anthropic_url: []const u8 = default_anthropic_url,
+    /// The user's own Anthropic key, if set. Only ever sent to `anthropic_url`.
+    anthropic_api_key: ?[]const u8,
+    secret: []const u8,
+
+    /// Handle one request. Called by `httpx.serve`, possibly from many tasks at once.
+    pub fn handle(self: *const Proxy, arena: Allocator, request: *Request) !void {
+        const method = request.head.method;
+        // Reading the body later reuses this memory, so keep our own copy.
+        const target = try arena.dupe(u8, request.head.target);
+        const path = httpx.pathOf(target);
+
+        if (!self.authorized(request)) {
+            return respondError(request, arena, .unauthorized, "missing or wrong proxy secret");
+        }
+
+        if (method == .GET and std.mem.eql(u8, path, "/v1/models")) {
+            return self.handleModels(arena, request);
+        }
+        if (method == .POST and (std.mem.eql(u8, path, "/v1/messages") or
+            std.mem.eql(u8, path, "/v1/messages/count_tokens")))
+        {
+            return self.handleMessages(arena, request, target);
+        }
+        return respondError(request, arena, .not_found, "not found");
+    }
+
+    fn authorized(self: *const Proxy, request: *const Request) bool {
+        const given = httpx.header(request, secret_header) orelse return false;
+        return httpx.constantTimeEql(given, self.secret);
+    }
+
+    /// GET /v1/models: the Claude models, plus what the provider serves.
+    fn handleModels(self: *const Proxy, arena: Allocator, request: *Request) !void {
+        var out: Io.Writer.Allocating = .init(arena);
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+
+        try json.beginObject();
+        try json.objectField("object");
+        try json.write("list");
+        try json.objectField("data");
+        try json.beginArray();
+        for (claude_models) |id| {
+            // Not twice, when the provider serves this one.
+            if (self.routes.findProvider(id) == null) try writeModel(&json, id, "anthropic");
+        }
+        for (self.routes.entries) |*entry| {
+            if (entry.servesAnyModel()) {
+                // No fixed list: ask the provider what it has. An empty list is fine.
+                const ids = self.discoverModels(arena, entry) catch continue;
+                for (ids) |id| {
+                    // Only what we would send there. Its Claude models go to Anthropic.
+                    if (self.routes.findProvider(id) == entry) try writeModel(&json, id, entry.name);
+                }
+            } else {
+                for (entry.models) |id| try writeModel(&json, id, entry.name);
+            }
+        }
+        try json.endArray();
+        try json.endObject();
+
+        try httpx.respondJson(request, .ok, out.written());
+    }
+
+    fn writeModel(json: *std.json.Stringify, id: []const u8, owner: []const u8) !void {
+        try json.write(.{ .id = id, .object = "model", .owned_by = owner });
+    }
+
+    fn discoverModels(self: *const Proxy, arena: Allocator, entry: *const providers.ProviderEntry) ![]const []const u8 {
+        const base = try provider_mod.modelsBaseUrl(arena, entry.api_url, entry.provider_type);
+        return httpx.fetchModelIds(self.client, arena, base, entry.api_key);
+    }
+
+    /// POST /v1/messages and /v1/messages/count_tokens. Every model request lands here.
+    fn handleMessages(self: *const Proxy, arena: Allocator, request: *Request, target: []const u8) !void {
+        const path = httpx.pathOf(target);
+        const inbound = try Inbound.collect(arena, request);
+
+        const body = try httpx.readBody(request, arena, max_request_body) orelse
+            return respondError(request, arena, .payload_too_large, "the request body is too large");
+        if (body.len == 0) return respondError(request, arena, .bad_request, "the request body is empty");
+
+        // Do not guess where a request we cannot read should go.
+        // Anthropic refuses such a body the same way.
+        const info = RequestInfo.parse(arena, body) orelse
+            return respondError(request, arena, .bad_request, unreadable_request);
+        const entry = self.providerFor(info.model) orelse {
+            // Anthropic. Use the user's API key if they have one,
+            // else the login Claude Code sent.
+            const auth: []const Header = if (self.anthropic_api_key) |key|
+                try arena.dupe(Header, &.{.{ .name = "x-api-key", .value = key }})
+            else
+                inbound.auth;
+
+            return self.forward(arena, request, .{
+                // `target` keeps the query string, like "?beta=true".
+                .url = try arena.print("{s}{s}", .{ self.anthropic_url, target }),
+                .body = body,
+                .auth = auth,
+                .headers = inbound.passthrough,
+                .user_agent = inbound.user_agent,
+            }, .as_is);
+        };
+
+        const model = info.model.?;
+        const base = std.mem.trimEnd(u8, entry.api_url, "/");
+        const is_count_tokens = std.mem.endsWith(u8, path, "/count_tokens");
+
+        // Claude Code can put a routing prefix on the model id.
+        // The provider wants its own bare id.
+        const upstream_model = entry.resolveModel(model);
+        const provider_body = if (std.mem.eql(u8, upstream_model, model))
+            body
+        else
+            bodyWithModel(arena, body, upstream_model) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Sending it on with the wrong model id would only give a confusing error.
+                else => return respondError(request, arena, .bad_request, unreadable_request),
+            };
+
+        // Only the provider's own key goes to the provider.
+        // The user's Anthropic login never does.
+        const key = entry.api_key orelse "";
+        const auth: []const Header = if (key.len > 0)
+            try arena.dupe(Header, &.{.{ .name = "authorization", .value = try arena.print("Bearer {s}", .{key}) }})
+        else
+            &.{};
+
+        switch (entry.provider_type) {
+            .anthropic_compat => return self.forward(arena, request, .{
+                // `target` keeps the query string, like "?beta=true".
+                .url = try arena.print("{s}{s}", .{ base, target }),
+                .body = provider_body,
+                .auth = auth,
+                .headers = try anthropicHeaders(arena, inbound.passthrough),
+            }, .as_is),
+            .openai_compat => {
+                // OpenAI has no endpoint to count tokens. Answer with an estimate.
+                if (is_count_tokens) {
+                    return httpx.respondJsonValue(request, arena, .ok, .{ .input_tokens = estimateTokens(body) });
+                }
+                const dialect: translator.Dialect = .{ .max_completion_tokens = isOpenAI(base) };
+                const openai_body = translator.anthropicToOpenAI(arena, provider_body, dialect) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return respondError(request, arena, .bad_request, unreadable_request),
+                };
+                return self.forward(arena, request, .{
+                    .url = try arena.print("{s}/chat/completions", .{base}),
+                    .body = openai_body,
+                    .auth = auth,
+                }, .{ .translate = .{ .model = model, .stream = info.stream } });
+            },
+        }
+    }
+
+    /// The provider for `model`. Null means Anthropic.
+    fn providerFor(self: *const Proxy, model: ?[]const u8) ?*const providers.ProviderEntry {
+        const id = model orelse return null;
+        return self.routes.findProvider(id);
+    }
+
+    /// Send the request upstream and hand the answer back to the client.
+    fn forward(self: *const Proxy, arena: Allocator, request: *Request, upstream: httpx.Outgoing, reply: Reply) !void {
+        var upstream_request: std.http.Client.Request = undefined;
+        var response = httpx.send(self.client, arena, &upstream_request, upstream) catch |err| {
+            self.log.debug("request to {s} failed: {t}", .{ upstream.url, err });
+            const message = try arena.print("mcc could not reach {s}: {t}", .{ upstream.url, err });
+            return respondError(request, arena, .bad_gateway, message);
+        };
+        defer upstream_request.deinit();
+
+        const status = response.head.status;
+        // Copy what we need from the head first. Reading the body reuses its memory.
+        const headers = try copyResponseHeaders(arena, &response);
+        // How long the body is, when the provider said so and did not pack it.
+        const announced_length = if (response.head.content_encoding == .identity) response.head.content_length else null;
+        const reader = try bodyReader(arena, &response);
+
+        const t = switch (reply) {
+            .as_is => {
+                var body_writer = try request.respondStreaming(try arena.alloc(u8, 4096), .{
+                    .respond_options = .{ .status = status, .keep_alive = false, .extra_headers = headers },
+                });
+                return pipe(reader, &body_writer, announced_length);
+            },
+            .translate => |t| t,
+        };
+
+        if (status.class() != .success) {
+            const raw = reader.allocRemaining(arena, .limited(max_error_body)) catch "";
+            const body = try translator.errorToAnthropic(arena, status, raw);
+            var kept: std.ArrayList(Header) = .empty;
+            for (headers) |h| {
+                if (isOneOf(h.name, &retry_headers)) try kept.append(arena, h);
+            }
+            return httpx.respondJsonWith(request, arena, status, body, kept.items);
+        }
+
+        // For the ids the provider does not send.
+        var random: [8]u8 = undefined;
+        self.client.io.random(&random);
+        const unique = try arena.print("{x}", .{&random});
+
+        if (t.stream) return translateStream(arena, request, reader, t.model, unique);
+
+        const raw = reader.allocRemaining(arena, .limited(max_response_body)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.StreamTooLong => return respondError(request, arena, .bad_gateway, "the provider's answer is too large"),
+            error.ReadFailed => return respondError(request, arena, .bad_gateway, "the connection to the provider was lost"),
+        };
+        const body = translator.openAIToAnthropic(arena, raw, t.model, unique) catch {
+            // Not an answer. Often an error that came with status 200.
+            const reason = try translator.providerErrorText(arena, raw);
+            const message = if (reason.len > 0)
+                try arena.print("the provider sent an answer mcc could not read: {s}", .{reason})
+            else
+                "the provider sent an empty answer";
+            return respondError(request, arena, .bad_gateway, message);
+        };
+        return httpx.respondJson(request, .ok, body);
+    }
+};
+
+/// Reply with an error in Anthropic's format, so Claude Code can show the message.
+fn respondError(request: *Request, arena: Allocator, status: std.http.Status, message: []const u8) !void {
+    const body = try translator.errorBody(arena, status, message);
+    try httpx.respondJson(request, status, body);
+}
+
+/// The headers an Anthropic-style provider needs to read the request the way
+/// Claude Code meant it. Nothing else of the client goes to a provider.
+fn anthropicHeaders(arena: Allocator, client_headers: []const Header) ![]const Header {
+    var headers: std.ArrayList(Header) = .empty;
+    var has_version = false;
+    for (client_headers) |h| {
+        if (!isOneOf(h.name, &.{ "anthropic-version", "anthropic-beta" })) continue;
+        if (std.ascii.eqlIgnoreCase(h.name, "anthropic-version")) has_version = true;
+        try headers.append(arena, h);
+    }
+    if (!has_version) try headers.append(arena, .{ .name = "anthropic-version", .value = anthropic_version });
+    return headers.items;
+}
+
+/// True for OpenAI's own API. Other servers that speak its format are not meant.
+fn isOpenAI(api_url: []const u8) bool {
+    const uri = std.Uri.parse(api_url) catch return false;
+    const host = httpx.hostText(uri) orelse return false;
+    return std.ascii.eqlIgnoreCase(host, "api.openai.com");
+}
+
+fn copyResponseHeaders(arena: Allocator, response: *const std.http.Client.Response) ![]const Header {
+    var headers: std.ArrayList(Header) = .empty;
+    var it = response.head.iterateHeaders();
+    while (it.next()) |h| {
+        if (h.name.len == 0 or isOneOf(h.name, &dropped_response_headers)) continue;
+        try headers.append(arena, .{
+            .name = try arena.dupe(u8, h.name),
+            .value = try arena.dupe(u8, h.value),
+        });
+    }
+    return headers.items;
+}
+
+/// A reader for the response body. It unpacks the body if the upstream
+/// compressed it anyway, because we promise the client a plain one.
+fn bodyReader(arena: Allocator, response: *std.http.Client.Response) !*Io.Reader {
+    const transfer_buffer = try arena.alloc(u8, 16 * 1024);
+    const window_size = response.head.content_encoding.minBufferCapacity();
+    if (window_size == 0) return response.reader(transfer_buffer);
+
+    const decompress = try arena.create(std.http.Decompress);
+    return response.readerDecompressing(transfer_buffer, decompress, try arena.alloc(u8, window_size));
+}
+
+/// Copy the body to the client as it arrives.
+/// A stream must not wait for a full buffer, or the text shows up in bursts.
+/// `announced_length` is how long the provider said the body is, if it said so.
+fn pipe(reader: *Io.Reader, body_writer: *std.http.BodyWriter, announced_length: ?u64) !void {
+    var copied: u64 = 0;
+    while (true) {
+        const bytes = reader.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            // Do not end the body cleanly: the client must see that it was cut short.
+            error.ReadFailed => return error.UpstreamReadFailed,
+        };
+        try body_writer.writer.writeAll(bytes);
+        reader.toss(bytes.len);
+        copied += bytes.len;
+        try flushNow(body_writer);
+    }
+    // A connection that closed early looks like a normal end. The length tells them apart.
+    if (announced_length) |length| if (copied != length) return error.UpstreamReadFailed;
+    try body_writer.end();
+}
+
+/// Send what was written so far to the client, now.
+/// There are two buffers on the way out: the body's own, then the connection's.
+fn flushNow(body_writer: *std.http.BodyWriter) !void {
+    try body_writer.writer.flush();
+    try body_writer.flush();
+}
+
+/// Read the provider's OpenAI event stream and send it on as an Anthropic one.
+fn translateStream(arena: Allocator, request: *Request, reader: *Io.Reader, model: []const u8, unique: []const u8) !void {
+    var body_writer = try request.respondStreaming(try arena.alloc(u8, 4096), .{
+        .respond_options = .{
+            .keep_alive = false,
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = "text/event-stream" },
+                .{ .name = "cache-control", .value = "no-cache" },
+            },
+        },
+    });
+    const out = &body_writer.writer;
+
+    var stream: translator.StreamTranslator = .init(arena, model, unique);
+    defer stream.deinit();
+
+    // What came before the first event. A provider that cannot stream
+    // answers with plain JSON, often an error. Then this is all we get.
+    var no_stream: std.ArrayList(u8) = .empty;
+    var saw_event = false;
+
+    // Grows as needed, so a long line is never cut.
+    var line: Io.Writer.Allocating = .init(arena);
+    while (!stream.finished) {
+        _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_stream_line)) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            error.ReadFailed => {
+                try stream.fail(out, "the connection to the provider was lost");
+                break;
+            },
+            error.StreamTooLong => {
+                try stream.fail(out, "the provider sent a line that is too long");
+                break;
+            },
+        };
+        // Nothing buffered means the stream ended. Else the newline is next: skip it.
+        const at_end = reader.bufferedLen() == 0;
+        if (!at_end) reader.toss(1);
+
+        if (sseData(line.written())) |data| {
+            saw_event = true;
+            try stream.feed(data, out);
+            try flushNow(&body_writer);
+        } else if (!saw_event and no_stream.items.len < max_no_stream_text) {
+            try no_stream.appendSlice(arena, line.written());
+            try no_stream.append(arena, '\n');
+        }
+        line.clearRetainingCapacity();
+        if (at_end) break;
+    }
+
+    if (!saw_event) {
+        const reason = try translator.providerErrorText(arena, no_stream.items);
+        if (reason.len > 0) try stream.fail(out, try arena.print("the provider did not send a stream: {s}", .{reason}));
+    }
+    // Does nothing after an error. Reports a stream that was cut off.
+    try stream.finish(out);
+    try body_writer.end();
+}
+
+/// The payload of an SSE `data:` line. Null for every other kind of line.
+fn sseData(line: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, line, "\r");
+    if (!std.mem.startsWith(u8, trimmed, "data:")) return null;
+    const data = trimmed["data:".len..];
+    // The space after the colon is optional.
+    return if (std.mem.startsWith(u8, data, " ")) data[1..] else data;
+}
+
+test anthropicUrl {
+    try std.testing.expectEqualStrings(default_anthropic_url, anthropicUrl(""));
+    try std.testing.expectEqualStrings(default_anthropic_url, anthropicUrl(" / "));
+    try std.testing.expectEqualStrings("https://gateway.example/claude", anthropicUrl("https://gateway.example/claude/"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:4000", anthropicUrl("http://127.0.0.1:4000"));
+}
+
+test sseData {
+    try std.testing.expectEqualStrings("{\"a\":1}", sseData("data: {\"a\":1}").?);
+    try std.testing.expectEqualStrings("{\"a\":1}", sseData("data:{\"a\":1}\r").?);
+    try std.testing.expectEqualStrings("[DONE]", sseData("data: [DONE]").?);
+    try std.testing.expect(sseData("event: ping") == null);
+    try std.testing.expect(sseData(": keep-alive") == null);
+    try std.testing.expect(sseData("") == null);
 }

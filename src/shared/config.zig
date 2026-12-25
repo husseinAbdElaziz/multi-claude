@@ -1,113 +1,130 @@
+//! Where mcc keeps things on disk.
+//! Every path in the project is built here.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const join = std.fs.path.join;
 
-const c = @cImport({
-    @cInclude("stdlib.h");
-});
+/// A dir in `profiles` with this in front of its name is a deleted profile, not a profile.
+pub const trash_prefix = ".deleted-";
+/// And with this it is a profile that `mcc new` is still making.
+pub const staging_prefix = ".new-";
 
-/// Read $HOME and return it as an allocated string. Errors with
-/// `error.HomeDirectoryNotFound` when the env var is unset (extremely
-/// unusual on macOS/Linux, can happen in stripped-down containers).
-pub fn homeDir(allocator: Allocator) ![]u8 {
-    const name: [*:0]const u8 = "HOME";
-    const home_ptr = c.getenv(name);
-    if (home_ptr) |ptr| {
-        return allocator.dupe(u8, std.mem.span(ptr));
+pub const Paths = struct {
+    /// The user's real claude dir. This is the "default" profile.
+    /// mcc never changes it.
+    claude_dir: []const u8,
+    /// mcc's own dir: `~/.multi-claude`.
+    mcc_dir: []const u8,
+    /// `~/.multi-claude/profiles`.
+    profiles_dir: []const u8,
+
+    pub fn init(arena: Allocator, io: std.Io, env: *const std.process.Environ.Map) !Paths {
+        const home = try fullPath(arena, io, env.get("HOME") orelse "");
+        if (home.len == 0) return error.HomeDirectoryNotFound;
+        return fromHome(arena, home, try fullPath(arena, io, env.get("CLAUDE_CONFIG_DIR") orelse ""));
     }
-    return error.HomeDirectoryNotFound;
-}
 
-/// Resolve the user's "real" claude config dir:
-///
-///   $CLAUDE_CONFIG_DIR (if set and non-empty) → used as-is
-///   $HOME/.claude                              → fallback
-///
-/// This is the dir the "default" profile is. The launcher never
-/// modifies it — only non-default profiles are under mcc's control.
-pub fn canonicalClaudeDir(allocator: Allocator) ![]u8 {
-    const custom = try getEnvVar(allocator, "CLAUDE_CONFIG_DIR");
-    if (custom) |path| return path;
+    /// Same as `init`, but with the inputs passed in. Tests use a fake home.
+    pub fn fromHome(arena: Allocator, home: []const u8, claude_config_dir: ?[]const u8) !Paths {
+        const mcc_dir = try join(arena, &.{ home, ".multi-claude" });
+        const profiles_dir = try join(arena, &.{ mcc_dir, "profiles" });
 
-    const home = try homeDir(allocator);
-    defer allocator.free(home);
-    return std.fmt.allocPrint(allocator, "{s}/.claude", .{home});
-}
+        // $CLAUDE_CONFIG_DIR wins over ~/.claude.
+        // But inside an mcc session it points at a profile.
+        // That is not the user's real dir, so we skip it.
+        const custom = claude_config_dir orelse "";
+        const claude_dir = if (custom.len > 0 and !isInside(custom, profiles_dir))
+            try arena.dupe(u8, custom)
+        else
+            try join(arena, &.{ home, ".claude" });
 
-/// Path to mcc's own config root (`~/.multi-claude`). Holds the
-/// `profiles/`, the global `provider.json`, the update-check cache,
-/// etc. Created lazily by `mcc new` or `mcc ui`.
-pub fn mccDir(allocator: Allocator) ![]u8 {
-    const home = try homeDir(allocator);
-    defer allocator.free(home);
-    return std.fmt.allocPrint(allocator, "{s}/.multi-claude", .{home});
-}
-
-/// Path to mcc's reserved config file (`~/.multi-claude/config.zon`).
-/// Currently unused by the launcher but reserved for future global
-/// settings; surfaced so the install / update commands don't collide
-/// with it.
-pub fn mccConfigPath(allocator: Allocator) ![]u8 {
-    const home = try homeDir(allocator);
-    defer allocator.free(home);
-    return std.fmt.allocPrint(allocator, "{s}/.multi-claude/config.zon", .{home});
-}
-
-/// Internal helper: build `<home>/.multi-claude/profiles/<name><suffix>`.
-/// `suffix` is "" for the profile root, "/config" for the composed
-/// CLAUDE_CONFIG_DIR, "/manifest.zon" for the metadata file, etc.
-/// Every per-profile path in the project is expressed in terms of
-/// this function so the layout is defined in one place.
-fn profileSubpath(allocator: Allocator, profile_name: []const u8, suffix: []const u8) ![]u8 {
-    const home = try homeDir(allocator);
-    defer allocator.free(home);
-    return std.fmt.allocPrint(allocator, "{s}/.multi-claude/profiles/{s}{s}", .{
-        home,
-        profile_name,
-        suffix,
-    });
-}
-
-/// Root directory of a profile (`~/.multi-claude/profiles/<name>`).
-/// Contains the manifest, the composed `config/`, the run lock, and
-/// any provider config.
-pub fn profileDir(allocator: Allocator, profile_name: []const u8) ![]u8 {
-    return profileSubpath(allocator, profile_name, "");
-}
-
-/// The composed CLAUDE_CONFIG_DIR for a profile — what mcc sets
-/// `CLAUDE_CONFIG_DIR` to when launching that profile. Inside, shared
-/// resources are symlinks to ~/.claude, private resources are empty
-/// dirs ready for claude to populate.
-pub fn profileConfigDir(allocator: Allocator, profile_name: []const u8) ![]u8 {
-    return profileSubpath(allocator, profile_name, "/config");
-}
-
-/// Path to a profile's metadata file (`manifest.zon`).
-pub fn profileManifestPath(allocator: Allocator, profile_name: []const u8) ![]u8 {
-    return profileSubpath(allocator, profile_name, "/manifest.zon");
-}
-
-/// Path to a profile's advisory run lock (`run.lock`). Held by the
-/// launcher for the duration of the child `claude` process; prevents
-/// two instances of the same profile from clobbering each other's
-/// sessions.
-pub fn profileLockPath(allocator: Allocator, profile_name: []const u8) ![]u8 {
-    return profileSubpath(allocator, profile_name, "/run.lock");
-}
-
-/// Read an environment variable by name, returning an allocated copy
-/// of its value or null when unset. `name` must be ≤ 64 chars (a
-/// defensive cap; real env names are much shorter).
-pub fn getEnvVar(allocator: Allocator, name: []const u8) !?[]u8 {
-    // c.getenv needs a null-terminated string
-    var buf: [65]u8 = undefined;
-    if (name.len >= buf.len) return error.EnvironmentVariableNameTooLong;
-    @memcpy(buf[0..name.len], name);
-    buf[name.len] = 0;
-    const ptr = c.getenv(buf[0..name.len :0]);
-    if (ptr) |p| {
-        const val = try allocator.dupe(u8, std.mem.span(p));
-        return val;
+        return .{ .claude_dir = claude_dir, .mcc_dir = mcc_dir, .profiles_dir = profiles_dir };
     }
-    return null;
+
+    /// True when `path` is inside one of mcc's profiles.
+    pub fn isProfilePath(self: Paths, path: []const u8) bool {
+        return isInside(path, self.profiles_dir);
+    }
+
+    /// `~/.multi-claude/profiles/<name>`
+    pub fn profileDir(self: Paths, allocator: Allocator, name: []const u8) ![]u8 {
+        return join(allocator, &.{ self.profiles_dir, name });
+    }
+
+    /// The dir claude uses for this profile (`CLAUDE_CONFIG_DIR`).
+    pub fn profileConfigDir(self: Paths, allocator: Allocator, name: []const u8) ![]u8 {
+        return join(allocator, &.{ self.profiles_dir, name, "config" });
+    }
+
+    pub fn manifestPath(self: Paths, allocator: Allocator, name: []const u8) ![]u8 {
+        return join(allocator, &.{ self.profiles_dir, name, "manifest.zon" });
+    }
+
+    /// Where a profile is moved before its files are removed.
+    /// It is next to the profile, so the move never has to cross to another disk.
+    /// The dot makes it a name that no profile can have.
+    pub fn trashPath(self: Paths, allocator: Allocator, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/" ++ trash_prefix ++ "{s}", .{ self.profiles_dir, name });
+    }
+
+    /// Held while claude runs, so a profile runs only once at a time.
+    pub fn lockPath(self: Paths, allocator: Allocator, name: []const u8) ![]u8 {
+        return join(allocator, &.{ self.profiles_dir, name, "run.lock" });
+    }
+
+    /// `profile == null` is the global file used by every profile without its own.
+    pub fn providerPath(self: Paths, allocator: Allocator, profile: ?[]const u8) ![]u8 {
+        if (profile) |name| return join(allocator, &.{ self.profiles_dir, name, "provider.json" });
+        return join(allocator, &.{ self.mcc_dir, "provider.json" });
+    }
+
+    /// Remembers when we last asked GitHub for a new version.
+    pub fn updateCachePath(self: Paths, allocator: Allocator) ![]u8 {
+        return join(allocator, &.{ self.mcc_dir, ".update_check" });
+    }
+};
+
+/// A relative path counts from where mcc was started.
+/// Our links live somewhere else, so they need the full path.
+fn fullPath(arena: Allocator, io: std.Io, path: []const u8) ![]const u8 {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return path;
+    const cwd = std.process.currentPathAlloc(io, arena) catch return path;
+    return std.fs.path.resolveAlloc(arena, &.{ cwd, path });
+}
+
+fn isInside(path: []const u8, dir: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, dir)) return false;
+    return path.len == dir.len or path[dir.len] == '/';
+}
+
+test "init: a relative HOME becomes a full path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", "rel/home");
+    const paths = try Paths.init(arena, std.testing.io, &env);
+    try std.testing.expect(std.fs.path.isAbsolute(paths.claude_dir));
+    try std.testing.expect(std.mem.endsWith(u8, paths.claude_dir, "/rel/home/.claude"));
+    try std.testing.expect(std.fs.path.isAbsolute(paths.profiles_dir));
+}
+
+test "init: a relative CLAUDE_CONFIG_DIR becomes a full path" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", "/home/me");
+    try env.put("CLAUDE_CONFIG_DIR", "rel/claude");
+    const paths = try Paths.init(arena, std.testing.io, &env);
+    try std.testing.expect(std.fs.path.isAbsolute(paths.claude_dir));
+    try std.testing.expect(std.mem.endsWith(u8, paths.claude_dir, "/rel/claude"));
+
+    // A full path stays as it is. No HOME is an error.
+    try env.put("CLAUDE_CONFIG_DIR", "/etc/claude");
+    try std.testing.expectEqualStrings("/etc/claude", (try Paths.init(arena, std.testing.io, &env)).claude_dir);
+    _ = env.swapRemove("HOME");
+    try std.testing.expectError(error.HomeDirectoryNotFound, Paths.init(arena, std.testing.io, &env));
 }

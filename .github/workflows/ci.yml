@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main, master]
 
+# The tests only read the code.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -13,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        zig_version: ["0.16.0"]
+        zig_version: ["0.17.1"]
 
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +35,9 @@ jobs:
 
       - name: Run tests
         run: zig build test --summary all
+
+      - name: Run end-to-end test
+        run: zig build smoke
 
       - name: Upload ReleaseSafe binary
         if: matrix.os == 'ubuntu-latest' && github.event_name == 'push'

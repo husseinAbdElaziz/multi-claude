@@ -1,46 +1,52 @@
 const std = @import("std");
+const suggest = @import("src").suggest;
 
-// Test the real implementation shipped in main.zig.
-const levenshtein = @import("src").levenshtein;
+const levenshtein = suggest.levenshtein;
+const t = std.testing;
 
 test "levenshtein: identical strings" {
-    try std.testing.expectEqual(@as(usize, 0), levenshtein("hello", "hello"));
+    try t.expectEqual(@as(?usize, 0), levenshtein("hello", "hello"));
 }
 
-test "levenshtein: single character difference" {
-    try std.testing.expectEqual(@as(usize, 1), levenshtein("hello", "hallo"));
+test "levenshtein: one edit" {
+    try t.expectEqual(@as(?usize, 1), levenshtein("cat", "bat")); // changed
+    try t.expectEqual(@as(?usize, 1), levenshtein("cat", "cats")); // added
+    try t.expectEqual(@as(?usize, 1), levenshtein("cats", "cat")); // removed
+    try t.expectEqual(@as(?usize, 1), levenshtein("work", "wrk"));
 }
 
-test "levenshtein: one character insertion" {
-    try std.testing.expectEqual(@as(usize, 1), levenshtein("hell", "hello"));
+test "levenshtein: several edits" {
+    try t.expectEqual(@as(?usize, 3), levenshtein("abc", "xyz"));
+    try t.expectEqual(@as(?usize, 2), levenshtein("personal", "persnl"));
+    try t.expectEqual(@as(?usize, 3), levenshtein("kitten", "sitting"));
 }
 
-test "levenshtein: one character deletion" {
-    try std.testing.expectEqual(@as(usize, 1), levenshtein("hello", "hell"));
+test "levenshtein: empty strings" {
+    try t.expectEqual(@as(?usize, 5), levenshtein("", "hello"));
+    try t.expectEqual(@as(?usize, 5), levenshtein("hello", ""));
+    try t.expectEqual(@as(?usize, 0), levenshtein("", ""));
 }
 
-test "levenshtein: completely different strings" {
-    try std.testing.expectEqual(@as(usize, 4), levenshtein("abcd", "xyza"));
+test "levenshtein: the longest names still work, longer ones give null" {
+    const longest: [64]u8 = @splat('a');
+    try t.expectEqual(@as(?usize, 0), levenshtein(&longest, &longest));
+    try t.expectEqual(@as(?usize, 64), levenshtein(&longest, ""));
+
+    const too_long: [65]u8 = @splat('a');
+    try t.expectEqual(@as(?usize, null), levenshtein(&too_long, "a"));
+    try t.expectEqual(@as(?usize, null), levenshtein("a", &too_long));
 }
 
-test "levenshtein: empty string" {
-    try std.testing.expectEqual(@as(usize, 5), levenshtein("", "hello"));
-    try std.testing.expectEqual(@as(usize, 5), levenshtein("hello", ""));
+test "closest: picks the nearest name within two edits" {
+    const names = [_][]const u8{ "personal", "work", "client-a" };
+    try t.expectEqualStrings("personal", suggest.closest("peronal", &names).?);
+    try t.expectEqualStrings("work", suggest.closest("wrok", &names).?);
+    try t.expectEqualStrings("client-a", suggest.closest("client-b", &names).?);
 }
 
-test "levenshtein: both empty" {
-    try std.testing.expectEqual(@as(usize, 0), levenshtein("", ""));
-}
-
-test "levenshtein: personal vs persnl (2 char diff)" {
-    try std.testing.expectEqual(@as(usize, 2), levenshtein("personal", "persnl"));
-}
-
-test "levenshtein: work vs wrk (1 char diff)" {
-    try std.testing.expectEqual(@as(usize, 1), levenshtein("work", "wrk"));
-}
-
-test "levenshtein: long strings exceed buffer" {
-    const long = "a" ** 64;
-    try std.testing.expectEqual(@as(usize, 0), levenshtein(long, long));
+test "closest: no hint when nothing is near, or the name is already right" {
+    const names = [_][]const u8{ "personal", "work" };
+    try t.expect(suggest.closest("zzzzzz", &names) == null);
+    try t.expect(suggest.closest("work", &names) == null);
+    try t.expect(suggest.closest("work", &.{}) == null);
 }

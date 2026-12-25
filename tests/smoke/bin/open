@@ -1,0 +1,7 @@
+#!/bin/sh
+# `mcc ui` opens a browser with this command. In the smoke test nothing should open.
+# The test only wants to know which link mcc asked for.
+if [ -n "$SMOKE_OPEN_LOG" ]; then
+    printf '%s\n' "$1" >> "$SMOKE_OPEN_LOG"
+fi
+exit 0

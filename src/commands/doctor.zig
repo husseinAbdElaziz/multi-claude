@@ -1,149 +1,125 @@
+//! `mcc doctor`: check that mcc can do its job on this machine.
 const std = @import("std");
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const config = @import("../shared/config.zig");
+const Context = @import("../shared/context.zig").Context;
 const fsx = @import("../shared/fsx.zig");
-const Log = @import("../shared/log.zig").Log;
+const profile = @import("../profile/profile.zig");
+const resources = @import("../profile/resources.zig");
 
-/// Run a set of health checks and report each one. Exits non-zero when
-/// any blocking check fails. Checks:
-///
-///   1. `claude` is on PATH
-///   2. $CLAUDE_CONFIG_DIR state in the current shell (informational)
-///   3. ~/.claude exists (warn if not — claude needs to run once first)
-///   4. ~/.multi-claude exists (info if not — created on first `mcc new`)
-///   5. no broken symlinks inside any profile's config dir
-pub fn check(allocator: Allocator, logger: Log) !void {
+/// Run all checks and print one line for each.
+/// Fails with `error.Reported` when a check found a real problem.
+pub fn check(ctx: Context) !void {
     var ok = true;
 
-    // 1. Check claude is on PATH
-    const claude_path = try findExecutable(allocator, "claude");
-    if (claude_path) |path| {
-        logger.info("✓ claude found at {s}", .{path});
-        allocator.free(path);
+    if (try findExecutable(ctx, "claude")) |path| {
+        ctx.log.info("✓ claude found at {s}", .{path});
     } else {
-        logger.err("✗ claude not found on PATH", .{});
+        ctx.log.err("✗ claude not found on PATH", .{});
         ok = false;
     }
 
-    // 2. Report the CLAUDE_CONFIG_DIR mechanism (set per-profile at launch)
-    const ccd = try config.getEnvVar(allocator, "CLAUDE_CONFIG_DIR");
-    if (ccd) |val| {
-        defer allocator.free(val);
-        logger.info("ℹ CLAUDE_CONFIG_DIR is set in this shell: {s}", .{val});
+    // Only for information. mcc sets this variable itself when it runs a profile.
+    if (ctx.env.get("CLAUDE_CONFIG_DIR")) |value| {
+        ctx.log.info("ℹ CLAUDE_CONFIG_DIR is set in this shell: {s}", .{value});
     } else {
-        logger.info("ℹ CLAUDE_CONFIG_DIR not set (default profile uses ~/.claude)", .{});
+        ctx.log.info("ℹ CLAUDE_CONFIG_DIR not set (default profile uses ~/.claude)", .{});
     }
 
-    // 3. Check ~/.claude exists
-    const claude_dir = try config.canonicalClaudeDir(allocator);
-    defer allocator.free(claude_dir);
-
-    if (fsx.exists(claude_dir)) {
-        logger.info("✓ ~/.claude exists at {s}", .{claude_dir});
+    if (fsx.exists(ctx.io, ctx.paths.claude_dir)) {
+        ctx.log.info("✓ claude config found at {s}", .{ctx.paths.claude_dir});
     } else {
-        logger.warn("⚠ ~/.claude not found at {s} (run 'claude' first to initialize)", .{claude_dir});
+        ctx.log.warn("⚠ claude config not found at {s} (run 'claude' first to initialize)", .{ctx.paths.claude_dir});
     }
 
-    // 4. Check ~/.multi-claude exists
-    const mcc_dir = try config.mccDir(allocator);
-    defer allocator.free(mcc_dir);
-
-    if (fsx.exists(mcc_dir)) {
-        logger.info("✓ ~/.multi-claude exists", .{});
+    // mcc's own dirs can be links, to another disk for example.
+    if (fsx.brokenLinkTarget(ctx.io, ctx.arena, ctx.paths.mcc_dir)) |target| {
+        ctx.log.err("✗ ~/.multi-claude is a link to {s}, and that is not there", .{target});
+        ok = false;
+    } else if (fsx.exists(ctx.io, ctx.paths.mcc_dir)) {
+        ctx.log.info("✓ ~/.multi-claude exists", .{});
     } else {
-        logger.info("ℹ ~/.multi-claude not found (will be created on first 'mcc new')", .{});
+        ctx.log.info("ℹ ~/.multi-claude not found (will be created on first 'mcc new')", .{});
+    }
+    if (fsx.brokenLinkTarget(ctx.io, ctx.arena, ctx.paths.profiles_dir)) |target| {
+        ctx.log.err("✗ {s} is a link to {s}, and that is not there", .{ ctx.paths.profiles_dir, target });
+        ok = false;
     }
 
-    // 5. Check for broken symlinks in profiles
-    const profiles_dir = try std.fmt.allocPrint(allocator, "{s}/profiles", .{mcc_dir});
-    defer allocator.free(profiles_dir);
-
-    if (fsx.exists(profiles_dir)) {
-        const names = try fsx.listSubdirs(allocator, profiles_dir);
-        defer {
-            for (names) |n| allocator.free(n);
-            allocator.free(names);
-        }
-
-        var broken_total: usize = 0;
-        for (names) |name| {
-            const config_dir = try std.fmt.allocPrint(
-                allocator,
-                "{s}/{s}/config",
-                .{ profiles_dir, name },
-            );
-            defer allocator.free(config_dir);
-
-            broken_total += checkBrokenSymlinks(allocator, config_dir);
-        }
-
-        if (broken_total == 0) {
-            logger.info("✓ no broken symlinks in profiles", .{});
-        } else {
-            logger.err("✗ {d} broken symlink(s) found in profiles", .{broken_total});
+    if (checkProfiles(ctx)) |fine| {
+        if (!fine) ok = false;
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        // One more finding, not the end of the checkup.
+        else => {
+            ctx.log.err("✗ cannot read {s} ({t})", .{ ctx.paths.profiles_dir, err });
             ok = false;
-        }
+        },
     }
 
-    if (ok) {
-        logger.info("doctor: all checks passed", .{});
+    if (!ok) return ctx.fail("doctor: some checks failed", .{});
+    ctx.log.info("doctor: all checks passed", .{});
+}
+
+/// Look at every profile and say what is wrong. True when nothing is.
+fn checkProfiles(ctx: Context) !bool {
+    var fine = true;
+
+    var broken: usize = 0;
+    for (try profile.names(ctx, ctx.arena)) |name| {
+        const shared = profile.isShared(ctx, name) catch |err| {
+            ctx.log.err("✗ profile '{s}': its manifest.zon cannot be read ({t}), so mcc will not start it", .{ name, err });
+            fine = false;
+            continue;
+        };
+        broken += try reportBrokenLinks(ctx, name, shared);
+    }
+    if (broken == 0) {
+        ctx.log.info("✓ no broken symlinks in profiles", .{});
     } else {
-        logger.err("doctor: some checks failed", .{});
-        std.process.exit(1);
+        ctx.log.err("✗ {d} broken symlink(s) in profiles (running the profile once repairs the ones mcc made)", .{broken});
+        fine = false;
     }
+
+    for (try profile.brokenLinks(ctx, ctx.arena)) |name| {
+        ctx.log.err("✗ profile '{s}' is a link to a place that is not there (plug the disk in, or run: mcc delete {s})", .{ name, name });
+        fine = false;
+    }
+    // The files of such a profile are still on disk, where `mcc ls` does not show them.
+    for (try profile.unfinishedDeletes(ctx, ctx.arena)) |name| {
+        ctx.log.err("✗ the delete of profile '{s}' did not finish, some of its files are still there (run: mcc delete {s})", .{ name, name });
+        fine = false;
+    }
+    for (try profile.unfinishedCreates(ctx, ctx.arena)) |dir| {
+        ctx.log.err("✗ a 'mcc new' did not finish and left files behind. Remove {s}/{s}", .{ ctx.paths.profiles_dir, dir });
+        fine = false;
+    }
+    return fine;
 }
 
-/// Count broken symlinks inside `dir_path`. A symlink is "broken" when
-/// `readlink` returns a target that doesn't exist (the symlink resolves
-/// to nothing). This usually means the user's real ~/.claude was
-/// reorganized and a previously-symlinked file moved or was deleted.
-fn checkBrokenSymlinks(allocator: Allocator, dir_path: []const u8) usize {
-    var count: usize = 0;
-    const io = Io.Threaded.global_single_threaded.io();
-
-    if (!fsx.exists(dir_path)) return 0;
-
-    const dir = Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return 0;
-    defer Io.Dir.close(dir, io);
-
-    var it = Io.Dir.iterate(dir);
-    while (it.next(io) catch return 0) |entry| {
-        const full_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{dir_path, entry.name}) catch continue;
-        defer allocator.free(full_path);
-
-        if (fsx.isSymlink(full_path)) {
-            // Check if the target exists
-            var buf: [4096]u8 = undefined;
-            const len = Io.Dir.readLinkAbsolute(io, full_path, &buf) catch continue;
-            const target = buf[0..len];
-
-            if (!fsx.exists(target)) {
-                count += 1;
-            }
+/// Print every link in the profile that points at nothing. Returns how many.
+fn reportBrokenLinks(ctx: Context, name: []const u8, shared: bool) !usize {
+    var broken: usize = 0;
+    const config_dir = try ctx.paths.profileConfigDir(ctx.arena, name);
+    for (resources.resources) |resource| {
+        const link = try std.fs.path.join(ctx.arena, &.{ config_dir, resource.path });
+        // A link that is there, but leads nowhere.
+        if (!fsx.isSymlink(ctx.io, link) or fsx.exists(ctx.io, link)) continue;
+        broken += 1;
+        if (resources.policy(resource, shared)) {
+            ctx.log.warn("  broken link: {s}", .{link});
+        } else {
+            // mcc makes no link here, so it does not repair this one either.
+            ctx.log.warn("  broken link (your own, fix or remove it): {s}", .{link});
         }
     }
-
-    return count;
+    return broken;
 }
 
-/// Search $PATH for an executable file named `name`. Returns the first
-/// directory that contains a file with that name, or null if it's not
-/// anywhere on PATH. The returned path is allocated; caller frees.
-fn findExecutable(allocator: Allocator, name: []const u8) !?[]u8 {
-    const path_var = try config.getEnvVar(allocator, "PATH");
-    defer if (path_var) |p| allocator.free(p);
-
-    if (path_var) |path| {
-        var iter = std.mem.tokenizeScalar(u8, path, ':');
-        while (iter.next()) |dir| {
-            const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{dir, name});
-            if (fsx.exists(full)) {
-                return full;
-            }
-            allocator.free(full);
-        }
+/// The first runnable file called `name` on PATH.
+fn findExecutable(ctx: Context, name: []const u8) !?[]const u8 {
+    var dirs = std.mem.tokenizeScalar(u8, ctx.env.get("PATH") orelse "", ':');
+    while (dirs.next()) |dir| {
+        const candidate = try std.fs.path.join(ctx.arena, &.{ dir, name });
+        if (fsx.isExecutable(ctx.io, candidate)) return candidate;
     }
-
     return null;
 }

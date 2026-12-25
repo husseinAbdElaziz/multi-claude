@@ -1,340 +1,267 @@
+//! Starts `claude` for a profile.
+//! When the profile has a provider with a URL, the proxy runs next to it.
 const std = @import("std");
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const config = @import("../shared/config.zig");
+const Environ = std.process.Environ;
+const Context = @import("../shared/context.zig").Context;
+const fsx = @import("../shared/fsx.zig");
+const install = @import("../shared/install.zig");
+const jsonw = @import("../shared/jsonw.zig");
+const proc = @import("../shared/proc.zig");
 const composer = @import("../profile/composer.zig");
-const manifest = @import("../profile/manifest.zig");
 const lock = @import("../profile/lock.zig");
+const profile = @import("../profile/profile.zig");
 const provider_mod = @import("../provider/provider.zig");
-const providers_mod = @import("../provider/providers.zig");
 const proxy_mod = @import("../proxy/proxy.zig");
 const update = @import("../commands/update.zig");
-const fsx = @import("../shared/fsx.zig");
-const proc = @import("../shared/proc.zig");
-const Log = @import("../shared/log.zig").Log;
 
-const propagateTerm = proc.propagateTerm;
+/// The variables we change in claude's environment.
+const changed_variables = [_][]const u8{
+    "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+};
+/// Before we change one of them, the user's own value is kept under this prefix.
+/// An mcc that is started inside the session begins from that value again.
+const user_value_prefix = "MCC_USER_";
 
-const Init = std.process.Init.Minimal;
-const Io = std.Io;
-
-/// Build a properly-initialized threaded Io for spawning child processes.
+/// Undo what an mcc session around us did to the environment.
+/// Call it before anything reads the environment.
 ///
-/// The global `Io.Threaded.global_single_threaded` instance uses a
-/// *failing* allocator, so any `std.process.spawn` through it returns
-/// `OutOfMemory`. Spawning needs a real allocator, and the parent
-/// `environ` is required so `argv[0]` (e.g. "claude") can be resolved
-/// against `PATH`.
-fn spawnIo(allocator: Allocator, init: Init) Io.Threaded {
-    return Io.Threaded.init(allocator, .{ .environ = init.environ });
-}
-
-/// Resolve the provider config for `profile_name` (null = global default)
-/// and, when a provider is configured, materialize a `providers.json` so
-/// the proxy has something to route against. Also surfaces the configured
-/// model id via `model_arg` (transferred ownership — the caller frees it).
-///
-/// Three outcomes:
-///   - No provider configured: clean up any stale synthesized
-///     providers.json (a previous openai_compat run may have left one
-///     that would now point the launcher at a phantom proxy), set
-///     `model_arg` to null, return.
-///   - Provider configured without an api_url: record the model id in
-///     `model_arg` (for --model) but don't synthesize providers.json
-///     (no proxy is needed when there's no URL to route through).
-///   - Provider configured with an api_url: synthesize providers.json so
-///     the launcher can spawn the proxy, set `model_arg` to the model
-///     (or "*" when none, so the proxy can match any non-claude model
-///     that Claude Code sends).
-fn applyProvider(
-    allocator: Allocator,
-    logger: Log,
-    profile_name: ?[]const u8,
-    model_arg: *?[]u8,
-) !void {
-    const maybe_prov = provider_mod.load(allocator, profile_name) catch null;
-    if (maybe_prov) |p| {
-        var pp = p;
-        defer pp.deinit(allocator);
-
-        // Disown model so deinit doesn't free it; we track lifetime via model_arg.
-        if (pp.model) |m| {
-            pp.model = null;
-            model_arg.* = m;
+/// Without it, an mcc inside a session would take the session's profile dir
+/// for the user's claude dir, and the session's proxy for the user's own gateway.
+pub fn restoreUserEnv(env: *Environ.Map) !void {
+    inline for (changed_variables) |name| {
+        if (env.get(user_value_prefix ++ name)) |saved| {
+            // Empty means the user had not set it.
+            if (saved.len > 0) try env.put(name, saved) else _ = env.swapRemove(name);
+            _ = env.swapRemove(user_value_prefix ++ name);
         }
-
-        if (pp.api_url) |url| {
-            // Route through proxy for both compat types. This keeps ANTHROPIC_API_KEY
-            // out of Claude's env (avoids "Detected a custom API key" prompt) and
-            // handles Anthropic→OpenAI translation for openai_compat endpoints.
-            // Always re-synthesize providers.json so URL/model/key changes take effect immediately.
-            const ptype: providers_mod.ProviderType = if (pp.openai_compat) .openai_compat else .anthropic_compat;
-            // Dupe model string into cfg so cfg.deinit owns it independently of model_arg.
-            // Wildcard "*" when no model set so proxy can match any non-claude model sent by Claude Code.
-            const model_str = if (model_arg.*) |m| try allocator.dupe(u8, m) else try allocator.dupe(u8, "*");
-            var models_buf = [1][]u8{model_str};
-            const owned_models = try allocator.dupe([]u8, &models_buf);
-            const entry = providers_mod.ProviderEntry{
-                .name = try allocator.dupe(u8, "provider"),
-                .provider_type = ptype,
-                .api_url = try allocator.dupe(u8, url),
-                .api_key = if (pp.api_key) |k| try allocator.dupe(u8, k) else null,
-                .models = owned_models,
-            };
-            const entries = try allocator.alloc(providers_mod.ProviderEntry, 1);
-            entries[0] = entry;
-            var cfg = providers_mod.Config{ .entries = entries };
-            try providers_mod.save(allocator, profile_name, cfg);
-            cfg.deinit(allocator);
-            logger.info("configured {s} provider proxy", .{@tagName(ptype)});
-        }
-    } else {
-        // No provider configured for this profile (or globally). A previous
-        // openai_compat run may have left a synthesized providers.json behind
-        // that would now point the launcher at a phantom proxy. Clean it up
-        // so the next launch is a true passthrough.
-        providers_mod.deleteConfig(allocator, profile_name) catch {};
     }
 }
 
-/// Run claude with the DEFAULT profile (i.e. `mcc` with no args).
-///
-/// Conceptually this is the "drop-in replacement for `claude`" path:
-/// there's no CLAUDE_CONFIG_DIR override, no profile dir, no symlinks —
-/// claude runs against the user's real ~/.claude. The only thing mcc
-/// adds here is provider routing: if a global provider.json is
-/// configured, we start the local proxy and point claude at it via
-/// ANTHROPIC_BASE_URL + ANTHROPIC_CUSTOM_HEADERS, exactly as for a named
-/// profile. With no provider configured this is effectively equivalent
-/// to running `claude` directly.
-pub fn runDefault(allocator: Allocator, logger: Log, init: Init) !void {
-    update.notifyIfOutdated(allocator, logger, init);
-
-    var threaded = spawnIo(allocator, init);
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    // Build env map with parent environment
-    var env_map = try std.process.Environ.createMap(init.environ, allocator);
-    defer env_map.deinit();
-
-    // model_arg is owned here and outlives spawn (argv holds a reference into it).
-    var model_arg: ?[]u8 = null;
-    defer if (model_arg) |m| allocator.free(m);
-
-    applyProvider(allocator, logger, null, &model_arg) catch |err| {
-        logger.warn("provider setup failed: {} — launching vanilla", .{err});
-    };
-
-    var proxy_child: ?std.process.Child = null;
-    _ = startProxyIfNeeded(allocator, logger, io, init.environ, null, &env_map, &proxy_child) catch |err| blk: {
-        logger.warn("proxy start failed: {} — launching without proxy", .{err});
-        break :blk @as(u16, 0);
-    };
-
-    var argv_list = std.ArrayList([]const u8).empty;
-    defer argv_list.deinit(allocator);
-    try argv_list.append(allocator, "claude");
-    if (model_arg) |m| try argv_list.appendSlice(allocator, &.{ "--model", m });
-    const argv = try argv_list.toOwnedSlice(allocator);
-    defer allocator.free(argv);
-
-    var child = try std.process.spawn(io, .{
-        .argv = argv,
-        .environ_map = &env_map,
-    });
-
-    const term = child.wait(io) catch {
-        if (proxy_child) |*pc| pc.kill(io);
-        return;
-    };
-    if (proxy_child) |*pc| pc.kill(io);
-    propagateTerm(term);
+/// Set a variable for claude, or remove it with null. The user's own value is kept aside first.
+fn setForClaude(env: *Environ.Map, comptime name: []const u8, value: ?[]const u8) !void {
+    comptime std.debug.assert(isChangedVariable(name));
+    if (env.get(user_value_prefix ++ name) == null) {
+        try env.put(user_value_prefix ++ name, env.get(name) orelse "");
+    }
+    if (value) |v| try env.put(name, v) else _ = env.swapRemove(name);
 }
 
-/// Run claude with a NAMED profile (`mcc <name>`).
+fn isChangedVariable(name: []const u8) bool {
+    for (changed_variables) |known| {
+        if (std.mem.eql(u8, known, name)) return true;
+    }
+    return false;
+}
+
+/// Run claude and wait for it. Returns the exit code mcc should end with.
 ///
-/// The flow:
-///   1. Check for updates (cached, non-blocking on the hot path).
-///   2. Make sure the profile's CLAUDE_CONFIG_DIR is composed (idempotent).
-///   3. Acquire an advisory lock on `<profile-dir>/run.lock` so two
-///      instances of the same profile can't fight over the same
-///      sessions / history files.
-///   4. Build a clean env: parent env + CLAUDE_CONFIG_DIR pointing at
-///      the profile's composed dir + provider routing (proxy env vars).
-///   5. Spawn the proxy if the profile has providers.json (or one was
-///      just synthesized from a single provider.json).
-///   6. Spawn claude as a child with that env.
-///   7. Wait for it, propagate the exit code, then kill the proxy (if
-///      any). The lock is intentionally NOT released here — see the
-///      comment in the body about why.
-pub fn runProfile(allocator: Allocator, logger: Log, profile_name: []const u8, extra_args: []const []const u8, init: Init) !void {
-    update.notifyIfOutdated(allocator, logger, init);
+/// `profile_name == null` is the default profile: the user's real claude dir.
+/// mcc changes nothing there. It only adds the provider, if one is set.
+pub fn run(ctx: Context, profile_name: ?[]const u8, claude_args: []const []const u8) !u8 {
+    // An update replaces this binary. Stop, so the user starts the new one.
+    if (update.offerUpdate(ctx)) |exit_code| return exit_code;
 
-    var threaded = spawnIo(allocator, init);
-    defer threaded.deinit();
-    const io = threaded.io();
+    const term = try runClaude(ctx, profile_name, claude_args);
+    // The proxy is stopped and the lock is free. Now end the way claude ended.
+    return proc.endLike(term);
+}
 
-    const profile_config = try config.profileConfigDir(allocator, profile_name);
-    defer allocator.free(profile_config);
+/// Start claude, with the proxy if needed, and wait until it ends.
+/// The lock and the proxy live only as long as this call.
+fn runClaude(ctx: Context, profile_name: ?[]const u8, claude_args: []const []const u8) !std.process.Child.Term {
+    // claude's environment: ours, plus what we set below.
+    var env = try ctx.env.clone(ctx.arena);
 
-    // Compose the config directory (idempotent), honoring the profile's
-    // sharing policy from its manifest. Fall back to shared if the manifest
-    // is missing — this handles profiles created by older mcc versions that
-    // didn't always write a manifest.
-    const shared = blk: {
-        const m = manifest.Manifest.load(allocator, profile_name) catch break :blk true;
-        defer allocator.free(m.name);
-        break :blk m.shared;
-    };
-    try composer.compose(allocator, logger, profile_name, shared);
+    var lock_file: ?Io.File = null;
+    defer if (lock_file) |file| lock.release(ctx.io, file);
 
-    // Acquire an advisory lock for the profile and hold it for the entire
-    // lifetime of the child `claude`. We deliberately do NOT release it
-    // in this function: the lock must stay held until `claude` exits,
-    // and `propagateTerm` ends this process via `std.process.exit` (which
-    // skips `defer`s). The kernel releases the flock when our fd is
-    // closed on exit, so there's no leak.
-    const lock_path = try config.profileLockPath(allocator, profile_name);
-    defer allocator.free(lock_path);
-
-    const lock_file = lock.tryAcquire(lock_path) catch |err| {
-        logger.err("could not lock profile '{s}': {} — refusing to launch", .{ profile_name, err });
-        std.process.exit(1);
-    };
-    if (lock_file == null) {
-        logger.err("profile '{s}' is already running — refusing to launch a second instance", .{profile_name});
-        std.process.exit(1);
+    if (profile_name) |name| {
+        try profile.requireExisting(ctx, name);
+        // Lock before touching the config dir.
+        // Two runs of one profile would mix their sessions and history.
+        lock_file = try profile.tryLock(ctx, name) orelse
+            return ctx.fail("profile '{s}' is already running", .{name});
+        const shared = profile.isShared(ctx, name) catch |err|
+            return ctx.fail("could not read the manifest of profile '{s}' ({t})", .{ name, err });
+        composer.compose(ctx, name, shared) catch |err|
+            return ctx.fail("could not prepare the config dir of profile '{s}' ({t})", .{ name, err });
+        try setForClaude(&env, "CLAUDE_CONFIG_DIR", try ctx.paths.profileConfigDir(ctx.arena, name));
+    } else if (env.get("CLAUDE_CONFIG_DIR")) |inherited| {
+        // Still a profile dir: we are inside a session of an older mcc, which did not
+        // keep the user's own value. "Default" must still mean the default profile.
+        if (ctx.paths.isProfilePath(inherited)) _ = env.swapRemove("CLAUDE_CONFIG_DIR");
     }
 
-    // Build the child's environment: clone the parent's env and add the
-    // variables mcc is responsible for setting:
-    //   CLAUDE_CONFIG_DIR       — points claude at the composed profile dir
-    //   ANTHROPIC_BASE_URL      — set by startProxyIfNeeded if a proxy runs
-    //   ANTHROPIC_API_KEY       — stripped by startProxyIfNeeded (so claude
-    //                             uses its own login, not the user's real key)
-    //   ANTHROPIC_CUSTOM_HEADERS — set by startProxyIfNeeded (carries the
-    //                              per-run gate secret for the proxy)
-    var env_map = try std.process.Environ.createMap(init.environ, allocator);
-    defer env_map.deinit();
-    try env_map.put("CLAUDE_CONFIG_DIR", profile_config);
-
-    // Load provider config (provider.json) and synthesize a providers.json
-    // when a URL is configured (so the proxy can route). `model_arg` is
-    // owned here and outlives the spawn call — argv holds a reference
-    // into it, and we free it after `wait` returns.
-    var model_arg: ?[]u8 = null;
-    defer if (model_arg) |m| allocator.free(m);
-
-    try applyProvider(allocator, logger, profile_name, &model_arg);
-
-    // Start the local proxy if a providers.json is in effect (including
-    // one we just synthesized from a single-provider config). The proxy
-    // gets the real ANTHROPIC_API_KEY from the original env so it can
-    // forward to api.anthropic.com when needed.
-    var proxy_child: ?std.process.Child = null;
-    const proxy_port = startProxyIfNeeded(allocator, logger, io, init.environ, profile_name, &env_map, &proxy_child) catch |err| blk: {
-        logger.warn("proxy start failed: {} — launching without proxy", .{err});
-        break :blk 0;
+    const provider = provider_mod.load(ctx.io, ctx.arena, ctx.paths, profile_name) catch |err|
+        return ctx.fail("could not read the provider config ({t}). Fix it with: mcc ui", .{err});
+    if (provider) |p| if (p.problem()) |problem| {
+        return ctx.fail("provider config: {s}. Fix it with: mcc ui", .{problem});
     };
-    _ = proxy_port;
 
-    var argv_list = std.ArrayList([]const u8).empty;
-    defer argv_list.deinit(allocator);
-    try argv_list.append(allocator, "claude");
-    if (model_arg) |m| try argv_list.appendSlice(allocator, &.{ "--model", m });
-    for (extra_args) |arg| try argv_list.append(allocator, arg);
-    const argv = try argv_list.toOwnedSlice(allocator);
-    defer allocator.free(argv);
+    var proxy: ?std.process.Child = null;
+    defer if (proxy) |*child| child.kill(ctx.io);
+    if (provider) |p| if (p.api_url != null) {
+        proxy = try startProxy(ctx, profile_name, &env);
 
-    var claude_child = try std.process.spawn(io, .{
-        .argv = argv,
-        .environ_map = &env_map,
-    });
-
-    const term = claude_child.wait(io) catch {
-        if (proxy_child) |*pc| { pc.kill(io); }
-        return;
+        const config_dir = env.get("CLAUDE_CONFIG_DIR") orelse ctx.paths.claude_dir;
+        if (settingsSetEnv(ctx, config_dir, "ANTHROPIC_BASE_URL")) {
+            ctx.log.warn("settings.json sets ANTHROPIC_BASE_URL in its \"env\" block. " ++
+                "Claude Code prefers that value, so it can skip this profile's provider", .{});
+        }
     };
-    if (proxy_child) |*pc| { pc.kill(io); }
-    propagateTerm(term);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(ctx.arena, "claude");
+    if (provider) |p| if (p.model) |model| try argv.appendSlice(ctx.arena, &.{ "--model", model });
+    try argv.appendSlice(ctx.arena, claude_args);
+
+    // From here on we must outlive claude, to stop the proxy and free the lock.
+    proc.forwardSignalsToChild(ctx.io);
+    var claude = std.process.spawn(ctx.io, .{ .argv = argv.items, .environ_map = &env }) catch |err|
+        return ctx.fail("could not start claude ({t}). Is it installed and on your PATH?", .{err});
+    proc.setForegroundChild(claude.id);
+    defer proc.setForegroundChild(null);
+    return proc.waitForeground(&claude);
 }
 
-/// Spawn the local proxy subprocess for `profile_name` if a
-/// `providers.json` is in effect, and inject the env vars claude needs
-/// to talk to it (ANTHROPIC_BASE_URL, ANTHROPIC_CUSTOM_HEADERS).
-///
-/// Returns the port the proxy is listening on (0 if no proxy was
-/// started). On success, `child_out` is set to the spawned child — the
-/// caller MUST `kill` it before exiting, otherwise the proxy outlives
-/// claude and binds the port forever.
-fn startProxyIfNeeded(
-    allocator: Allocator,
-    logger: Log,
-    io: Io,
-    environ: std.process.Environ,
-    profile_name: ?[]const u8,
-    env_map: *std.process.Environ.Map,
-    child_out: *?std.process.Child,
-) !u16 {
-    var pcfg = providers_mod.load(allocator, profile_name) catch return 0;
-    if (pcfg == null) return 0;
-    const entry_count = pcfg.?.entries.len;
-    pcfg.?.deinit(allocator);
-    if (entry_count == 0) return 0;
+/// True when the `settings.json` in `config_dir` sets `name` in its "env" block.
+/// Claude Code prefers such a value over the one we put in its environment.
+fn settingsSetEnv(ctx: Context, config_dir: []const u8, name: []const u8) bool {
+    const path = std.fs.path.join(ctx.arena, &.{ config_dir, "settings.json" }) catch return false;
+    const text = fsx.readFile(ctx.io, ctx.arena, path) catch return false;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, text, .{}) catch return false;
+    if (root != .object) return false;
+    const settings_env = jsonw.getObject(&root.object, "env") orelse return false;
+    return settings_env.contains(name);
+}
 
-    // Reuse the caller's `io` for findFreePort + executablePathAlloc. The
-    // earlier code spun up two extra `Io.Threaded` instances (each
-    // spawning worker threads) on the hot path of every provider-backed
-    // launch.
-    const port = proxy_mod.findFreePort(io) catch return 0;
-    const port_str = try std.fmt.allocPrint(allocator, "{d}", .{port});
-    defer allocator.free(port_str);
+/// Start the proxy for this run and point claude's environment at it.
+/// The caller kills the returned child when claude is done.
+fn startProxy(ctx: Context, profile_name: ?[]const u8, env: *Environ.Map) !std.process.Child {
+    const exe = install.exePath(ctx.io, ctx.arena) orelse
+        return ctx.fail("could not find the mcc binary to start the provider proxy", .{});
 
-    logger.info("starting provider proxy on port {d}", .{port});
+    // A new secret for every run, so only this claude can use this proxy.
+    const secret = try proxy_mod.generateSecret(ctx.arena, ctx.io);
 
-    // Random per-run secret: injected as Claude Code's
-    // ANTHROPIC_API_KEY and required by the proxy on every request, so
-    // no other local process or browser page can drive the proxy with
-    // the user's real key.
-    const secret = try proxy_mod.generateSecret(allocator, io);
-    defer allocator.free(secret);
+    // The proxy gets our own environment. It still has the user's ANTHROPIC_API_KEY.
+    var proxy_env = try ctx.env.clone(ctx.arena);
+    try proxy_env.put(proxy_mod.secret_env, secret);
 
-    // Proxy inherits original environ so it has the real ANTHROPIC_API_KEY.
-    var proxy_env = try std.process.Environ.createMap(environ, allocator);
-    defer proxy_env.deinit();
-    try proxy_env.put("MCC_PROXY_SECRET", secret);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(ctx.arena, &.{ exe, "__proxy__" });
+    if (profile_name) |name| try argv.append(ctx.arena, name);
+    if (ctx.log.min_level == .debug) try argv.append(ctx.arena, "--verbose");
 
-    const self_exe = std.process.executablePathAlloc(io, allocator) catch null;
-    defer if (self_exe) |p| allocator.free(p);
-
-    // Use the caller's io so kill/wait on the child work with the same io.
-    const child = try std.process.spawn(io, .{
-        // Empty profile name → proxy's providers_mod.load falls back to the
-        // global ~/.multi-claude/providers.json (synthesized for the default run).
-        .argv = &.{ self_exe orelse return error.SelfExeNotFound, "__proxy__", profile_name orelse "", port_str },
+    var child = std.process.spawn(ctx.io, .{
+        .argv = argv.items,
         .environ_map = &proxy_env,
-    });
-    child_out.* = child;
+        // We never write to this pipe. It closes when we are gone, also when
+        // we are killed. That is how the proxy knows it must stop.
+        .stdin = .pipe,
+        .stdout = .pipe,
+    }) catch |err| return ctx.fail("could not start the provider proxy: {t}", .{err});
+    errdefer child.kill(ctx.io);
 
-    // Give proxy time to bind the port before Claude Code starts.
-    const ts = std.c.timespec{ .sec = 0, .nsec = 200_000_000 };
-    _ = std.c.nanosleep(&ts, null);
+    // The proxy picks a free port and tells us. It printed the reason if it could not start.
+    const port = readPort(ctx.io, &child) orelse
+        return ctx.fail("the provider proxy did not start", .{});
+    ctx.log.debug("provider proxy listens on port {d}", .{port});
 
-    const proxy_url = try std.fmt.allocPrint(allocator, "http://localhost:{d}", .{port});
-    defer allocator.free(proxy_url);
-
-    try env_map.put("ANTHROPIC_BASE_URL", proxy_url);
-
-    // Gate the proxy with a secret in a CUSTOM header, not the auth
-    // header, so Claude Code's own Anthropic credential (OAuth token or
-    // API key) still flows through untouched — needed to pass claude-*
-    // requests upstream. Dropping any inherited ANTHROPIC_API_KEY makes
-    // Claude use its own stored login and avoids the "Detected a custom
-    // API key" prompt.
-    _ = env_map.swapRemove("ANTHROPIC_API_KEY");
-    const custom_hdr = try std.fmt.allocPrint(allocator, "X-Mcc-Proxy-Secret: {s}", .{secret});
-    defer allocator.free(custom_hdr);
-    try env_map.put("ANTHROPIC_CUSTOM_HEADERS", custom_hdr);
-    return port;
+    try setForClaude(env, "ANTHROPIC_BASE_URL", try ctx.arena.print(proxy_mod.local_url ++ "{d}", .{port}));
+    // Without the key, Claude Code uses its own login for Claude models
+    // and does not ask about a "custom API key". The proxy has the key.
+    try setForClaude(env, "ANTHROPIC_API_KEY", null);
+    try setForClaude(env, "ANTHROPIC_CUSTOM_HEADERS", try withSecretHeader(
+        ctx.arena,
+        env.get("ANTHROPIC_CUSTOM_HEADERS") orelse "",
+        secret,
+    ));
+    return child;
 }
 
+/// The proxy prints its port as the first line on stdout.
+/// Null when it stopped without doing that.
+fn readPort(io: Io, child: *std.process.Child) ?u16 {
+    const stdout = child.stdout orelse return null;
+    var buffer: [32]u8 = undefined;
+    var reader = stdout.readerStreaming(io, &buffer);
+    const line = (reader.interface.takeDelimiter('\n') catch return null) orelse return null;
+    return std.fmt.parseInt(u16, std.mem.trim(u8, line, " \r"), 10) catch null;
+}
+
+/// The value for ANTHROPIC_CUSTOM_HEADERS: the user's own headers, plus our secret.
+/// Claude Code reads one "Name: value" per line.
+fn withSecretHeader(arena: Allocator, existing: []const u8, secret: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, existing, '\n');
+    while (lines.next()) |line| {
+        // A secret of another mcc session must not stay next to ours.
+        if (std.ascii.startsWithIgnoreCase(std.mem.trim(u8, line, " \r"), proxy_mod.secret_header ++ ":")) continue;
+        try out.print(arena, "{s}\n", .{line});
+    }
+    try out.print(arena, "{s}: {s}", .{ proxy_mod.secret_header, secret });
+    return out.items;
+}
+
+test "restoreUserEnv undoes what setForClaude did" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: Environ.Map = .init(arena);
+    try env.put("ANTHROPIC_BASE_URL", "https://gateway.example");
+    try env.put("ANTHROPIC_API_KEY", "sk-user");
+    try env.put("PATH", "/bin");
+
+    // What the launcher does for a session with a profile and a provider.
+    try setForClaude(&env, "CLAUDE_CONFIG_DIR", "/home/me/.multi-claude/profiles/work/config");
+    try setForClaude(&env, "ANTHROPIC_BASE_URL", "http://127.0.0.1:4000");
+    try setForClaude(&env, "ANTHROPIC_API_KEY", null);
+    try setForClaude(&env, "ANTHROPIC_CUSTOM_HEADERS", "X-Mcc-Proxy-Secret: s");
+    try std.testing.expectEqualStrings("http://127.0.0.1:4000", env.get("ANTHROPIC_BASE_URL").?);
+    try std.testing.expect(env.get("ANTHROPIC_API_KEY") == null);
+
+    // A second change must not overwrite what the user had.
+    try setForClaude(&env, "ANTHROPIC_BASE_URL", "http://127.0.0.1:5000");
+
+    // An mcc inside that session sees the user's own values again.
+    try restoreUserEnv(&env);
+    try std.testing.expect(env.get("CLAUDE_CONFIG_DIR") == null);
+    try std.testing.expectEqualStrings("https://gateway.example", env.get("ANTHROPIC_BASE_URL").?);
+    try std.testing.expectEqualStrings("sk-user", env.get("ANTHROPIC_API_KEY").?);
+    try std.testing.expect(env.get("ANTHROPIC_CUSTOM_HEADERS") == null);
+    try std.testing.expectEqualStrings("/bin", env.get("PATH").?);
+    // Nothing of ours is left behind.
+    try std.testing.expectEqual(@as(usize, 3), env.count());
+
+    // Outside a session there is nothing to undo.
+    try restoreUserEnv(&env);
+    try std.testing.expectEqual(@as(usize, 3), env.count());
+}
+
+test withSecretHeader {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "X-Mcc-Proxy-Secret: new",
+        try withSecretHeader(arena, "", "new"),
+    );
+    // The user's own headers stay.
+    try std.testing.expectEqualStrings(
+        "X-Team: a\nX-Trace: b\nX-Mcc-Proxy-Secret: new",
+        try withSecretHeader(arena, "X-Team: a\nX-Trace: b", "new"),
+    );
+    // A secret from another mcc session is replaced, not kept next to ours.
+    try std.testing.expectEqualStrings(
+        "X-Team: a\nX-Mcc-Proxy-Secret: new",
+        try withSecretHeader(arena, "X-Team: a\nx-mcc-proxy-secret: old", "new"),
+    );
+}

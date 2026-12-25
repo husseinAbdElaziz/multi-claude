@@ -1,49 +1,85 @@
-/// Small JSON helpers shared by the translator and the web/proxy servers.
-///
-/// The translator hand-builds JSON in streaming form (it's a small fixed shape
-/// and zig's json.Stringify would re-parse what we just parsed), so it needs
-/// a tiny set of utilities: escape a string, read a typed field off a parsed
-/// object, and re-serialize a parsed value. Those live here.
+//! Small helpers to read JSON.
+//! Each `get...` returns null when the key is missing or has another type.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const Value = std.json.Value;
+const ObjectMap = std.json.ObjectMap;
 
-/// Write `s` to `w` as a JSON string literal — including the surrounding
-/// double quotes — escaping the JSON-required characters (`"`, `\`, control
-/// chars) and `\u` escaping everything else in 0x00–0x1F.
-pub fn writeStr(w: *Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    for (s) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0x00...0x08, 0x0b...0x0c, 0x0e...0x1f => try w.print("\\u{x:04}", .{c}),
-        else => try w.writeByte(c),
-    };
-    try w.writeByte('"');
+/// The deepest nesting `parse` accepts.
+/// The JSON writer of std crashes past 256 levels. Real requests stay far below this.
+pub const max_depth = 200;
+
+/// Parse JSON that came from outside and that we may write out again.
+/// The value lives in `arena`.
+/// A key that comes twice keeps its last value, like most JSON readers do.
+pub fn parse(arena: Allocator, text: []const u8) !Value {
+    const value = try std.json.parseFromSliceLeaky(Value, arena, text, .{ .duplicate_field_behavior = .use_last });
+    if (!fitsDepth(value, max_depth)) return error.TooDeep;
+    return value;
 }
 
-/// Read a string field off a JSON object. Returns null if the key is missing
-/// OR present but not a string (e.g. number, null, object) — the caller
-/// doesn't need to know which.
-pub fn getStr(obj: *const std.json.ObjectMap, key: []const u8) ?[]const u8 {
+/// True when `value` has at most `levels` lists and objects inside each other.
+fn fitsDepth(value: Value, levels: usize) bool {
+    const children: []const Value = switch (value) {
+        .array => |list| list.items,
+        .object => |map| map.values(),
+        else => return true,
+    };
+    if (levels == 0) return false;
+    for (children) |child| {
+        if (!fitsDepth(child, levels - 1)) return false;
+    }
+    return true;
+}
+
+pub fn getStr(obj: *const ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     return if (v == .string) v.string else null;
 }
 
-/// Read an integer field off a JSON object. Returns null for missing keys
-/// and for any non-integer JSON value. JSON `float`s are NOT accepted here —
-/// the OpenAI→Anthropic translator only needs `prompt_tokens` /
-/// `completion_tokens` which the OpenAI spec defines as integers.
-pub fn getInt(obj: *const std.json.ObjectMap, key: []const u8) ?i64 {
+/// Whole numbers only. A float like 1.5 gives null.
+pub fn getInt(obj: *const ObjectMap, key: []const u8) ?i64 {
     const v = obj.get(key) orelse return null;
     return if (v == .integer) v.integer else null;
 }
 
-/// Re-serialize a parsed `std.json.Value` into a fresh, owned JSON string
-/// using zig's built-in stringify (with default settings, no whitespace).
-pub fn valueToJson(allocator: Allocator, v: std.json.Value) ![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, v, .{});
+pub fn getBool(obj: *const ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+pub fn getObject(obj: *const ObjectMap, key: []const u8) ?*const ObjectMap {
+    const v = obj.getPtr(key) orelse return null;
+    return if (v.* == .object) &v.object else null;
+}
+
+pub fn getArray(obj: *const ObjectMap, key: []const u8) ?[]const Value {
+    const v = obj.get(key) orelse return null;
+    return if (v == .array) v.array.items else null;
+}
+
+test parse {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The last value of a repeated key wins.
+    const twice = try parse(arena, "{\"path\":\"/a\",\"path\":\"/b\"}");
+    try std.testing.expectEqualStrings("/b", getStr(&twice.object, "path").?);
+
+    try std.testing.expectError(error.SyntaxError, parse(arena, "{ nope"));
+
+    // Nesting up to the limit is fine. One level more is refused.
+    const open: [max_depth]u8 = @splat('[');
+    const close: [max_depth]u8 = @splat(']');
+    const at_limit = open ++ close;
+    _ = try parse(arena, &at_limit);
+    try std.testing.expectError(error.TooDeep, parse(arena, "[" ++ at_limit ++ "]"));
+
+    // Far too deep must not crash either.
+    var deep: std.ArrayList(u8) = .empty;
+    for (0..5000) |_| try deep.appendSlice(arena, "{\"a\":");
+    try deep.append(arena, '1');
+    for (0..5000) |_| try deep.append(arena, '}');
+    try std.testing.expectError(error.TooDeep, parse(arena, deep.items));
 }

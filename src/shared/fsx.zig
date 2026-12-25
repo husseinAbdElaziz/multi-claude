@@ -1,184 +1,218 @@
+//! File system helpers.
+//! Paths can be absolute, or relative to the current dir.
 const std = @import("std");
-const builtin = @import("builtin");
-const posix = std.posix;
 const Io = std.Io;
+const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
 
-fn getIo() Io {
-    return Io.Threaded.global_single_threaded.io();
+/// Biggest file `readFile` loads. Our config files are tiny.
+const max_file_size = 4 * 1024 * 1024;
+
+/// True when `path` can be reached. A broken symlink counts as missing.
+pub fn exists(io: Io, path: []const u8) bool {
+    Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
 }
 
-/// Create a symbolic link: `link_path` → `target`.
-///
-/// Returns `error.SymlinkUnsupported` on Windows (the profile-sharing
-/// feature relies on symlinks; Windows is unsupported project-wide).
-/// Caller should ensure no existing entry is at `link_path` first
-/// (use `remove`).
-pub fn symlinkCreate(target: []const u8, link_path: []const u8) !void {
-    if (builtin.os.tag == .windows) {
-        return error.SymlinkUnsupported;
-    }
-    var target_buf: [4096:0]u8 = undefined;
-    var link_buf: [4096:0]u8 = undefined;
-    if (target.len >= target_buf.len) return error.NameTooLong;
-    if (link_path.len >= link_buf.len) return error.NameTooLong;
-    @memcpy(target_buf[0..target.len], target);
-    target_buf[target.len] = 0;
-    @memcpy(link_buf[0..link_path.len], link_path);
-    link_buf[link_path.len] = 0;
-    const rc = std.c.symlink(&target_buf, &link_buf);
-    if (rc != 0) return std.posix.unexpectedErrno(std.posix.errno(rc));
+/// True when `path` itself is a symlink, broken or not.
+pub fn isSymlink(io: Io, path: []const u8) bool {
+    const stat = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
 }
 
-/// Is `path` a symbolic link? Returns false on any error (missing
-/// file, not a link, permission denied) — callers use this as a
-/// "best-effort classification" hint.
-pub fn isSymlink(path: []const u8) bool {
-    const io = getIo();
-    var buf: [256]u8 = undefined;
-    if (std.fs.path.isAbsolute(path)) {
-        return (Io.Dir.readLinkAbsolute(io, path, &buf) catch return false) > 0;
-    } else {
-        return (Io.Dir.cwd().readLink(io, path, &buf) catch return false) > 0;
-    }
+/// True when `path` is a file we are allowed to run.
+pub fn isExecutable(io: Io, path: []const u8) bool {
+    const stat = Dir.cwd().statFile(io, path, .{}) catch return false;
+    if (stat.kind != .file) return false;
+    Dir.cwd().access(io, path, .{ .execute = true }) catch return false;
+    return true;
 }
 
-/// Create a directory and any missing parents (the moral equivalent
-/// of `mkdir -p`). A pre-existing directory is not an error.
-pub fn mkdirAll(path: []const u8) !void {
-    const io = getIo();
-    Io.Dir.createDirPath(Io.Dir.cwd(), io, path) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
+/// True when `path` is a dir, or a link to one.
+pub fn isDir(io: Io, path: []const u8) bool {
+    const stat = Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
+/// Like `mkdir -p`. A link to a dir counts as a dir.
+pub fn mkdirAll(io: Io, path: []const u8) !void {
+    Dir.cwd().createDirPath(io, path) catch |err| switch (err) {
+        // std looks at a link itself, not at where it leads.
+        error.NotDir => if (!isDir(io, path)) return err,
         else => return err,
     };
 }
 
-/// Does `path` exist (file, directory, symlink target, or symlink)?
-/// Any access error (not found, permission denied, etc.) is treated
-/// as "does not exist" so callers can use this as a single check
-/// without distinguishing error kinds.
-pub fn exists(path: []const u8) bool {
-    const io = getIo();
-    if (std.fs.path.isAbsolute(path)) {
-        Io.Dir.accessAbsolute(io, path, .{}) catch return false;
-    } else {
-        _ = Io.Dir.statFile(Io.Dir.cwd(), io, path, .{}) catch return false;
-    }
-    return true;
+/// Make one new dir. Fails with `error.PathAlreadyExists` when anything has that name,
+/// even a broken link. The parent dir must be there.
+pub fn mkdir(io: Io, path: []const u8) !void {
+    try Dir.cwd().createDir(io, path, .default_dir);
 }
 
-/// Delete a file or symlink. Idempotent — a missing file is not an
-/// error, since the caller is just trying to ensure it doesn't exist.
-/// (Not for directories; use `removeAll` for those.)
-pub fn remove(path: []const u8) !void {
-    const io = getIo();
-    if (std.fs.path.isAbsolute(path)) {
-        Io.Dir.deleteFileAbsolute(io, path) catch {};
-    } else {
-        Io.Dir.cwd().deleteFile(io, path) catch {};
-    }
+/// Give a file or dir another name, in one step. A link is moved itself, not what it points at.
+pub fn rename(io: Io, old_path: []const u8, new_path: []const u8) !void {
+    try Dir.rename(Dir.cwd(), old_path, Dir.cwd(), new_path, io);
 }
 
-/// Recursively remove a directory and all its contents. Idempotent —
-/// a missing directory is not an error. This is what `mcc delete` and
-/// `mcc uninstall` use to wipe profile / data dirs.
-pub fn removeAll(path: []const u8) !void {
-    const io = getIo();
-    if (std.fs.path.isAbsolute(path)) {
-        const parent = std.fs.path.dirname(path) orelse return;
-        const basename = std.fs.path.basename(path);
-        const dir = Io.Dir.openDirAbsolute(io, parent, .{}) catch return;
-        defer Io.Dir.close(dir, io);
-        dir.deleteTree(io, basename) catch {};
-    } else {
-        Io.Dir.cwd().deleteTree(io, path) catch {};
-    }
-}
-
-/// Write `content` to `full_path` atomically: write to `<path>.tmp`,
-/// fsync-equivalent (`chmod 0600` for secret files), rename over the
-/// final path. A crash mid-write leaves the original file intact
-/// (or the temp file, which is overwritten on the next save).
-///
-/// Used for all config writes (manifest.zon, provider.json, ...) so
-/// a partial write can never leave a corrupt config on disk.
-pub fn atomicWrite(allocator: Allocator, full_path: []const u8, content: []const u8) !void {
-    const io = getIo();
-    const tmp_path = try std.mem.concat(allocator, u8, &.{ full_path, ".tmp" });
-    defer allocator.free(tmp_path);
-
-    const file = if (std.fs.path.isAbsolute(tmp_path))
-        try Io.Dir.createFileAbsolute(io, tmp_path, .{})
-    else
-        try Io.Dir.createFile(Io.Dir.cwd(), io, tmp_path, .{});
-    defer Io.File.close(file, io);
-
-    try Io.File.writeStreamingAll(file, io, content);
-
-    // 0600: config files may hold provider API keys — keep them owner-only.
-    // Applied to the temp file so the final path inherits it through rename
-    // (no window where the secret sits world-readable).
-    if (builtin.os.tag != .windows and tmp_path.len < 4096) {
-        var pbuf: [4096:0]u8 = undefined;
-        @memcpy(pbuf[0..tmp_path.len], tmp_path);
-        pbuf[tmp_path.len] = 0;
-        _ = std.c.chmod(&pbuf, 0o600);
-    }
-
-    // Branch on absolute vs. relative the same way as the createFile call
-    // above. renameAbsolute asserts on relative paths, which would trap in
-    // debug and silently miscompile in release.
-    const rename = if (std.fs.path.isAbsolute(tmp_path))
-        Io.Dir.renameAbsolute(tmp_path, full_path, io)
-    else
-        Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), full_path, io);
-    rename catch |err| {
-        remove(tmp_path) catch {};
-        return err;
+/// Like `rename`, but it never replaces anything.
+/// Fails with `error.PathAlreadyExists` when the new name is taken, even by a broken link.
+pub fn renameNoReplace(io: Io, old_path: []const u8, new_path: []const u8) !void {
+    Dir.renamePreserve(Dir.cwd(), old_path, Dir.cwd(), new_path, io) catch |err| switch (err) {
+        error.PathAlreadyExists => return err,
+        // Not every file system can do this in one step.
+        else => return renameIfFree(io, old_path, new_path),
     };
 }
 
-/// List the names of immediate subdirectories of `path`. Returns an owned slice
-/// of owned names (caller frees each name and the slice). Yields an empty slice
-/// when `path` is missing or cannot be opened — never errors on those.
-pub fn listSubdirs(allocator: Allocator, path: []const u8) ![][]u8 {
-    var names: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (names.items) |n| allocator.free(n);
-        names.deinit(allocator);
-    }
-
-    const io = getIo();
-    const dir = (if (std.fs.path.isAbsolute(path))
-        Io.Dir.openDirAbsolute(io, path, .{ .iterate = true })
-    else
-        Io.Dir.cwd().openDir(io, path, .{ .iterate = true })) catch
-        return names.toOwnedSlice(allocator);
-    defer Io.Dir.close(dir, io);
-
-    var it = Io.Dir.iterate(dir);
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .directory) continue;
-        try names.append(allocator, try allocator.dupe(u8, entry.name));
-    }
-    return names.toOwnedSlice(allocator);
+/// The same in two steps: look, then rename.
+/// Between the steps the rename can replace an empty dir, and nothing else.
+pub fn renameIfFree(io: Io, old_path: []const u8, new_path: []const u8) !void {
+    if (exists(io, new_path) or isSymlink(io, new_path)) return error.PathAlreadyExists;
+    rename(io, old_path, new_path) catch |err| switch (err) {
+        // Somebody took the name between the two steps.
+        error.DirNotEmpty => return error.PathAlreadyExists,
+        else => return err,
+    };
 }
 
-/// Read an entire file into an allocated buffer. Errors on missing
-/// files, unreadable files, or stat failures. For files in the
-/// multi-KiB range or larger this is fine; for huge files you'd want
-/// a streaming reader instead.
-pub fn readFile(allocator: Allocator, path: []const u8) ![]u8 {
-    const io = getIo();
-    const file = if (std.fs.path.isAbsolute(path))
-        try Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_only })
-    else
-        try Io.Dir.openFile(Io.Dir.cwd(), io, path, .{ .mode = .read_only });
-    defer Io.File.close(file, io);
+/// Where the link at `path` points. Null when `path` is not a link.
+/// The result lives in `arena`.
+pub fn readLink(io: Io, arena: Allocator, path: []const u8) ?[]const u8 {
+    var buffer: [Dir.max_path_bytes]u8 = undefined;
+    const len = Dir.cwd().readLink(io, path, &buffer) catch return null;
+    return arena.dupe(u8, buffer[0..len]) catch null;
+}
 
-    const stat_buf = try Io.File.stat(file, io);
-    const file_size = @as(usize, @intCast(stat_buf.size));
-    const buffer = try allocator.alloc(u8, file_size);
-    _ = try Io.File.readPositionalAll(file, io, buffer, 0);
-    return buffer;
+/// The full path of `path` with every link followed. Null when nothing is there.
+/// The result lives in `arena`.
+pub fn realPath(io: Io, arena: Allocator, path: []const u8) ?[]const u8 {
+    return Dir.cwd().realPathFileAlloc(io, path, arena) catch null;
+}
+
+/// Where the link at `path` points, when nothing is there. Null for everything else.
+/// Like a link to a disk that is not plugged in.
+pub fn brokenLinkTarget(io: Io, arena: Allocator, path: []const u8) ?[]const u8 {
+    if (exists(io, path)) return null;
+    return readLink(io, arena, path);
+}
+
+/// Make `link_path` point at `target`. Fails if `link_path` already exists.
+pub fn symlink(io: Io, target: []const u8, link_path: []const u8) !void {
+    try Dir.cwd().symLink(io, target, link_path, .{});
+}
+
+/// Delete a file or a symlink. A missing file is fine.
+pub fn remove(io: Io, path: []const u8) !void {
+    Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
+/// Delete a dir and everything in it. A missing dir is fine.
+pub fn removeAll(io: Io, path: []const u8) !void {
+    try Dir.cwd().deleteTree(io, path);
+}
+
+/// Delete everything inside a dir, and keep the dir itself. A missing dir is fine.
+/// A link is never followed: for a `path` that is a link, nothing is deleted.
+pub fn removeContents(io: Io, path: []const u8) !void {
+    var dir = Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    // Deleting can make the listing skip an entry. Go again until a round finds nothing.
+    for (0..16) |_| {
+        var found = false;
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            found = true;
+            try dir.deleteTree(io, entry.name);
+        }
+        if (!found) return;
+    }
+    // Somebody keeps putting files there.
+    return error.DirNotEmpty;
+}
+
+/// Write a file so readers never see half of it.
+/// The data goes to a temp file first, then replaces `path` in one step.
+/// Missing parent dirs are created.
+///
+/// The file is owner-only (0600) from the start.
+/// Our config files can hold API keys.
+pub fn atomicWrite(io: Io, path: []const u8, content: []const u8) !void {
+    var atomic = try Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = .fromMode(0o600),
+        .make_path = true,
+        .replace = true,
+    });
+    defer atomic.deinit(io);
+
+    try atomic.file.writeStreamingAll(io, content);
+    try atomic.replace(io);
+}
+
+/// Read a whole file. The caller frees the result.
+pub fn readFile(io: Io, allocator: Allocator, path: []const u8) ![]u8 {
+    return Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_size));
+}
+
+/// Names of the dirs directly inside `path`, sorted. A link to a dir counts as a dir.
+/// A missing `path` gives an empty list. The names live in `arena`.
+pub fn listSubdirs(io: Io, arena: Allocator, path: []const u8) ![]const []const u8 {
+    var dir = Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const is_dir = switch (entry.kind) {
+            .directory => true,
+            // A link can lead to a dir, and some file systems do not say what an entry is. Look.
+            .sym_link, .unknown => blk: {
+                const stat = dir.statFile(io, entry.name, .{}) catch break :blk false;
+                break :blk stat.kind == .directory;
+            },
+            else => false,
+        };
+        if (is_dir) try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+
+    std.mem.sortUnstable([]const u8, names.items, {}, nameLessThan);
+    return names.items;
+}
+
+/// Names of the links directly inside `path` that lead nowhere, sorted.
+/// A missing `path` gives an empty list. The names live in `arena`.
+pub fn listBrokenLinks(io: Io, arena: Allocator, path: []const u8) ![]const []const u8 {
+    var dir = Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .sym_link and entry.kind != .unknown) continue;
+        const itself = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (itself.kind != .sym_link) continue;
+        // Following the link fails: nothing is there.
+        _ = dir.statFile(io, entry.name, .{}) catch {
+            try names.append(arena, try arena.dupe(u8, entry.name));
+        };
+    }
+
+    std.mem.sortUnstable([]const u8, names.items, {}, nameLessThan);
+    return names.items;
+}
+
+fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }

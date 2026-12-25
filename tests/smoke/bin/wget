@@ -1,0 +1,5 @@
+#!/bin/sh
+# A fake wget for the smoke test. It always fails.
+# mcc must not even try it here: there is a curl, and one download tool is enough.
+echo "wget $*" >> "${SMOKE_CURL_LOG:-/dev/null}"
+exit 1

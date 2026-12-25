@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""A fake `claude` for the smoke test.
+
+mcc starts it like the real one. It writes down how it was started
+(arguments and environment). Then it makes the requests that the test
+case asks for, through the proxy mcc gave it, and writes down the answers.
+
+    SMOKE_RECORD   where to write all of that, as JSON
+    SMOKE_CASE     which requests to make
+    SMOKE_EXIT     the exit code to end with (default 0)
+"""
+import json
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+def stdio_kind(fd):
+    """What we got as stdin, stdout or stderr: "closed", "null" for /dev/null, or "other"."""
+    try:
+        about = os.fstat(fd)
+    except OSError:
+        return "closed"
+    is_null = stat.S_ISCHR(about.st_mode) and about.st_rdev == os.stat(os.devnull).st_rdev
+    return "null" if is_null else "other"
+
+
+# Look before this script opens a file: a file would take the number of a closed one.
+stdio = [stdio_kind(fd) for fd in (0, 1, 2)]
+
+# A shell can hand claude one more open file: `claude --settings <(echo '{}')`.
+extra_fd_text = None
+if os.environ.get("SMOKE_READ_FD"):
+    try:
+        extra_fd_text = os.read(int(os.environ["SMOKE_READ_FD"]), 100).decode()
+    except OSError:
+        pass
+
+case = os.environ.get("SMOKE_CASE", "")
+record_path = os.environ["SMOKE_RECORD"]
+base_url = os.environ.get("ANTHROPIC_BASE_URL")
+
+# Claude Code adds these headers to every request: one "Name: value" per line.
+# mcc puts the proxy secret here.
+custom_headers = {}
+for line in os.environ.get("ANTHROPIC_CUSTOM_HEADERS", "").split("\n"):
+    if ":" in line:
+        name, value = line.split(":", 1)
+        custom_headers[name.strip()] = value.strip()
+
+record = {
+    "argv": sys.argv[1:],
+    "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+    "base_url": base_url,
+    "has_api_key": "ANTHROPIC_API_KEY" in os.environ,
+    "has_secret_env": "MCC_PROXY_SECRET" in os.environ,
+    "custom_header_names": sorted(custom_headers),
+    "stdio": stdio,
+    "extra_fd_text": extra_fd_text,
+    # True under `nohup`. mcc must hand that on, not undo it.
+    "ignores_hangup": signal.getsignal(signal.SIGHUP) == signal.SIG_IGN,
+    "calls": {},
+}
+
+
+def message(model, **more):
+    """A Messages request like Claude Code sends: a reminder first, the real prompt last."""
+    body = {
+        "model": model,
+        "max_tokens": 64,
+        "system": "be brief",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "<reminder>"},
+            {"type": "text", "text": "say hello"},
+        ]}],
+    }
+    body.update(more)
+    return body
+
+
+def say_started():
+    """Tell the test that we run, and who we are: our pid and the pid of mcc."""
+    with open(record_path + ".started", "w") as started:
+        started.write("%d %d" % (os.getpid(), os.getppid()))
+
+
+def wait_for_release():
+    """Stay alive until the test says stop."""
+    deadline = time.monotonic() + 30
+    while not os.path.exists(record_path + ".release") and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def json_or_text(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def read_events(response, events):
+    """Add the `data:` lines of an event stream to `events`, each with the time it arrived.
+
+    They are added one by one. So what came is kept when the stream breaks.
+    """
+    while True:
+        line = response.readline()
+        if not line:
+            return
+        line = line.decode().rstrip("\n")
+        if line.startswith("data: "):
+            events.append({"at": time.monotonic(), "data": json.loads(line[len("data: "):])})
+
+
+def lower_names(headers):
+    return {name.lower(): value for name, value in headers.items()}
+
+
+def call(name, method, path, body=None, stream=False, secret=True, headers=None):
+    """Make one request through the proxy. Keep the answer under `name`.
+
+    `body` is sent as JSON. Bytes are sent as they are.
+    """
+    # Like Claude Code: its own key, and a beta header.
+    all_headers = {"content-type": "application/json", "anthropic-beta": "smoke-beta", "x-api-key": "client-own-key"}
+    if secret:
+        all_headers.update(custom_headers)
+    all_headers.update(headers or {})
+
+    data = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
+    request = urllib.request.Request(base_url + path, data=data, method=method, headers=all_headers)
+    answer = {}
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            answer["status"] = response.status
+            answer["content_type"] = response.headers.get("content-type")
+            answer["header_count"] = len(response.headers)
+            answer["headers"] = lower_names(response.headers)
+            if stream:
+                answer["events"] = []
+                read_events(response, answer["events"])
+            else:
+                answer["body"] = json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        answer["status"] = error.code
+        answer["headers"] = lower_names(error.headers)
+        answer["body"] = json_or_text(error.read().decode())
+    except Exception as error:
+        answer["exception"] = repr(error)
+    record["calls"][name] = answer
+
+
+def call_raw(name, data):
+    """Send these exact bytes to the proxy. Keep what comes back, until it hangs up."""
+    host, port = base_url[len("http://"):].split(":")
+    answer = {}
+    try:
+        with socket.create_connection((host, int(port)), timeout=10) as conn:
+            conn.sendall(data)
+            # We send nothing more. A server that waits for more must not wait for ever.
+            conn.shutdown(socket.SHUT_WR)
+            response = b""
+            while True:
+                part = conn.recv(65536)
+                if not part:
+                    break
+                response += part
+            answer["response"] = response.decode(errors="replace")
+    except Exception as error:
+        answer["exception"] = repr(error)
+    record["calls"][name] = answer
+
+
+def run_mcc_inside():
+    """Start mcc again from in here, like a user who types `mcc ...` inside a Claude Code session.
+
+    Returns what the claude of that inner session wrote down.
+    """
+    inner_record = record_path + ".inner"
+    env = dict(os.environ, SMOKE_RECORD=inner_record, SMOKE_CASE=os.environ.get("SMOKE_INNER_CASE", ""))
+    done = subprocess.run(
+        [os.environ["SMOKE_MCC"]] + json.loads(os.environ.get("SMOKE_INNER_ARGS", "[]")),
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+    )
+    inner = {"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}
+    if os.path.exists(inner_record):
+        with open(inner_record) as f:
+            inner["claude"] = json.load(f)
+    return inner
+
+
+def call_with_expect_continue(name, path, body):
+    """Send the headers, wait for "100 Continue", and only then send the body.
+
+    Some HTTP clients do this for big requests. urllib cannot, so we use a socket.
+    """
+    host, port = base_url[len("http://"):].split(":")
+    data = json.dumps(body).encode()
+    head = "POST %s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: application/json\r\n" % (path, host, port)
+    head += "Content-Length: %d\r\nExpect: 100-continue\r\n" % len(data)
+    for header_name, value in custom_headers.items():
+        head += "%s: %s\r\n" % (header_name, value)
+
+    answer = {}
+    try:
+        with socket.create_connection((host, int(port)), timeout=10) as conn:
+            conn.sendall((head + "\r\n").encode())
+            answer["interim"] = conn.recv(4096).decode(errors="replace").split("\r\n")[0]
+            conn.sendall(data)
+            response = b""
+            while True:
+                part = conn.recv(65536)
+                if not part:
+                    break
+                response += part
+            answer["response"] = response.decode(errors="replace")
+    except Exception as error:
+        answer["exception"] = repr(error)
+    record["calls"][name] = answer
+
+
+if case == "openai":
+    call("no_secret", "POST", "/v1/messages", message("qwen"), secret=False)
+    call("wrong_secret", "POST", "/v1/messages", message("qwen"), secret=False, headers={"X-Mcc-Proxy-Secret": "nope"})
+    call("models", "GET", "/v1/models")
+    call("message", "POST", "/v1/messages?beta=true", message("qwen"))
+    call("stream", "POST", "/v1/messages?beta=true", message("qwen", stream=True), stream=True)
+    call("count_tokens", "POST", "/v1/messages/count_tokens?beta=true", message("qwen"))
+    call("unknown_path", "GET", "/v1/files")
+    call("empty_body", "POST", "/v1/messages")
+    call_with_expect_continue("expect_continue", "/v1/messages", message("qwen"))
+elif case == "any_model":
+    call("broken_model", "POST", "/v1/messages", message("broken"))
+    call("prefixed_model", "POST", "/v1/messages", message("lmstudio/llama"))
+elif case == "models":
+    call("models", "GET", "/v1/models")
+elif case == "faults":
+    # Request heads that do not end the way HTTP says. They must not take the proxy down.
+    call_raw("line_feed_head", ("GET /v1/models HTTP/1.1\nHost: x\n%s\n" % "".join(
+        "%s: %s\n" % header for header in custom_headers.items())).encode())
+    call_raw("odd_head", b"GET /v1/models HTTP/1.1\r\nA\r\n")
+    # Each of these model names asks the mock provider for one kind of trouble.
+    call("bad_head", "POST", "/v1/messages", message("badhead"))
+    call("rate_limit", "POST", "/v1/messages", message("ratelimit"))
+    call("error_200", "POST", "/v1/messages", message("error200"))
+    call("short", "POST", "/v1/messages", message("short"))
+    call("cut_off", "POST", "/v1/messages", message("cutoff", stream=True), stream=True)
+    call("dropped", "POST", "/v1/messages", message("dropped", stream=True), stream=True)
+    call("no_stream", "POST", "/v1/messages", message("nostream", stream=True), stream=True)
+    # JSON nested far deeper than any real request.
+    deep = b"[" * 3000 + b"]" * 3000
+    call("deep_content", "POST", "/v1/messages", b'{"model":"qwen","max_tokens":1,"messages":[{"role":"user","content":' + deep + b"}]}")
+    call("deep_tool_input", "POST", "/v1/messages", b'{"model":"qwen","max_tokens":1,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"x","input":{"a":' + deep + b"}}]}]}")
+    call("deep_with_prefix", "POST", "/v1/messages", b'{"model":"lmstudio/qwen","max_tokens":1,"x":' + deep + b',"messages":[]}')
+    # After all of that the proxy still works.
+    call("still_alive", "POST", "/v1/messages", message("qwen"))
+elif case == "flaky":
+    # Big enough that the proxy is still sending it when the provider resets the connection.
+    big = message("qwen")
+    big["messages"][0]["content"][1]["text"] = "x" * (4 * 1024 * 1024)
+    call("first", "POST", "/v1/messages", big)
+    call("second", "POST", "/v1/messages", message("qwen"))
+elif case == "unreadable":
+    # Not a request at all. mcc cannot know where such a body belongs.
+    call("not_json", "POST", "/v1/messages", b"{ nope")
+    call("not_an_object", "POST", "/v1/messages", b"[1, 2]")
+    call("cut_short", "POST", "/v1/messages", b'{"model":"qwen","messages":[')
+elif case == "inside":
+    record["inner"] = run_mcc_inside()
+elif case == "one_message":
+    call("message", "POST", "/v1/messages", message("qwen"))
+elif case == "anthropic":
+    call("message", "POST", "/v1/messages?beta=true", message("glm"))
+    call("stream", "POST", "/v1/messages", message("glm", stream=True), stream=True)
+    call("count_tokens", "POST", "/v1/messages/count_tokens", message("glm"))
+    call("own_version", "POST", "/v1/messages", message("glm"), headers={"anthropic-version": "2099-01-01"})
+elif case == "anthropic_short":
+    call("short", "POST", "/v1/messages", message("short"))
+elif case == "claude_model":
+    # A Claude model. mcc sends it to "Anthropic": in this test the mock, or an address where nothing listens.
+    call("message", "POST", "/v1/messages?beta=true", message(os.environ.get("SMOKE_MODEL", "claude-smoke-test")))
+elif case == "hold":
+    # Stay alive until the test says stop. This is how a test keeps a profile "running".
+    say_started()
+    wait_for_release()
+elif case == "count_signals":
+    # Like "hold", and write down every signal that arrives meanwhile.
+    record["signals"] = []
+    for wanted in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(wanted, lambda number, frame: record["signals"].append(signal.Signals(number).name))
+    say_started()
+    wait_for_release()
+elif case == "suspend":
+    # Ctrl-Z in Claude Code: it stops itself, and goes on after `fg`.
+    say_started()
+    os.kill(os.getpid(), signal.SIGTSTP)
+    record["resumed"] = True
+elif case == "die":
+    # End by a signal, like a program that was killed or that crashed.
+    number = int(os.environ["SMOKE_SIGNAL"])
+    signal.signal(number, signal.SIG_DFL)
+    os.kill(os.getpid(), number)
+
+with open(record_path, "w") as out:
+    json.dump(record, out)
+sys.exit(int(os.environ.get("SMOKE_EXIT", "0")))

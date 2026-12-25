@@ -1,34 +1,19 @@
 const std = @import("std");
 const Src = @import("src");
 
-// Force compilation of every source module so type errors surface in `zig build test`.
+// Compile every public declaration of every source module,
+// so a type error anywhere shows up in `zig build test`.
 test "source modules compile" {
     std.testing.refAllDecls(Src);
-    std.testing.refAllDecls(Src.fsx);
-    std.testing.refAllDecls(Src.cli);
-    std.testing.refAllDecls(Src.config);
-    std.testing.refAllDecls(Src.profile);
-    std.testing.refAllDecls(Src.manifest);
-    std.testing.refAllDecls(Src.resources);
-    std.testing.refAllDecls(Src.composer);
-    std.testing.refAllDecls(Src.launcher);
-    std.testing.refAllDecls(Src.lock);
-    std.testing.refAllDecls(Src.log);
-    std.testing.refAllDecls(Src.doctor);
-    std.testing.refAllDecls(Src.update);
-    std.testing.refAllDecls(Src.uninstall);
-    std.testing.refAllDecls(Src.provider);
-    std.testing.refAllDecls(Src.providers);
-    std.testing.refAllDecls(Src.translator);
-    std.testing.refAllDecls(Src.proxy);
-    std.testing.refAllDecls(Src.httpx);
-    std.testing.refAllDecls(Src.jsonw);
-    std.testing.refAllDecls(Src.cfgstore);
-    std.testing.refAllDecls(Src.proc);
+    inline for (comptime std.meta.declarations(Src)) |name| {
+        const value = @field(Src, name);
+        if (@TypeOf(value) == type and @typeInfo(value) == .@"struct") {
+            std.testing.refAllDecls(value);
+        }
+    }
 }
 
-// Pull in the actual test suites by importing their files so their `test`
-// blocks are discovered and executed by the test runner.
+// Import the test suites, so the test runner finds their `test` blocks.
 comptime {
     _ = @import("cli.zig");
     _ = @import("manifest.zig");
@@ -38,4 +23,5 @@ comptime {
     _ = @import("update.zig");
     _ = @import("routing.zig");
     _ = @import("proxy_parsing.zig");
+    _ = @import("translator.zig");
 }
