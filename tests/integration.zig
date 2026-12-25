@@ -629,7 +629,7 @@ test "integration: a running profile cannot be deleted" {
     try profile.create(ctx, "busy", true);
 
     // The launcher holds this lock while claude runs.
-    const held = (try profile.tryLock(ctx, "busy")).?;
+    const held = (try profile.tryLock(ctx, "busy", .shared)).?;
     try t.expectError(error.Reported, profile.delete(ctx, "busy"));
     try t.expect(fsx.exists(ctx.io, try ctx.paths.profileDir(ctx.arena, "busy")));
 
@@ -645,17 +645,26 @@ test "integration: lock acquisition and release" {
     const io = sandbox.ctx.io;
     const lock_path = try sandbox.path(&.{"test.lock"});
 
-    const first = (try lock.tryAcquire(io, lock_path)).?;
-    // Held: a second try gets nothing, and does not wait.
-    try t.expect(try lock.tryAcquire(io, lock_path) == null);
+    const first = (try lock.tryAcquire(io, lock_path, .exclusive)).?;
+    // Held alone: a second try gets nothing, shared or not, and does not wait.
+    try t.expect(try lock.tryAcquire(io, lock_path, .exclusive) == null);
+    try t.expect(try lock.tryAcquire(io, lock_path, .shared) == null);
 
+    // Made shared: a second run can join, a delete still cannot.
+    try t.expect(try lock.share(io, first));
+    const second = (try lock.tryAcquire(io, lock_path, .shared)).?;
+    try t.expect(try lock.tryAcquire(io, lock_path, .exclusive) == null);
+
+    // The lock is free when the last run is gone, not before.
     lock.release(io, first);
-    const again = (try lock.tryAcquire(io, lock_path)).?;
+    try t.expect(try lock.tryAcquire(io, lock_path, .exclusive) == null);
+    lock.release(io, second);
+    const again = (try lock.tryAcquire(io, lock_path, .exclusive)).?;
     lock.release(io, again);
 
     // No dir, no lock: a profile that was deleted cannot be locked back to life.
     const gone = try sandbox.path(&.{ "gone", "run.lock" });
-    try t.expectError(error.FileNotFound, lock.tryAcquire(io, gone));
+    try t.expectError(error.FileNotFound, lock.tryAcquire(io, gone, .exclusive));
     try t.expect(!fsx.exists(io, try sandbox.path(&.{"gone"})));
 }
 

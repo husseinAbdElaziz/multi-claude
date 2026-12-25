@@ -185,7 +185,7 @@ mcc uninstall --yes    # does not ask
 
 **Running**
 
-- Different profiles can run at the same time. The same profile cannot run twice.
+- Profiles can run at the same time. One profile can also run in more than one terminal.
 - Ctrl-C, Ctrl-Z and `fg` work as they do with `claude` alone. `mcc` ends with claude's exit code.
 - `kill <mcc>` or a closed terminal stops `claude` too. The proxy never outlives `mcc`.
 
@@ -233,7 +233,7 @@ What mcc does with links:
         skills/        -> ~/.claude/skills           (symlink)
         plugins/       -> ~/.claude/plugins          (symlink)
         sessions/                          (private dir)
-      run.lock                         # stops the same profile from running twice
+      run.lock                         # held while the profile runs, so it is not deleted then
 ```
 
 ## Building

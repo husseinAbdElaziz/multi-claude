@@ -1,17 +1,19 @@
-//! One lock file per profile, held while claude runs.
-//! It stops two runs of the same profile from mixing their sessions.
+//! One lock file per profile.
+//! Every run of the profile holds it shared, so many runs at once are fine.
+//! `mcc delete` and `mcc uninstall` need it alone. So they never remove a profile that runs.
 const std = @import("std");
 const Io = std.Io;
 
 /// Try to take the lock without waiting.
+/// `.shared` works next to other shared holders. `.exclusive` works only alone.
 /// Returns the open file on success. The lock is held as long as it stays open.
-/// Returns null when another process holds the lock.
+/// Returns null when another process holds the lock and ours does not fit next to it.
 /// Fails with `error.FileNotFound` when the dir of the lock file is gone.
-pub fn tryAcquire(io: Io, lock_path: []const u8) !?Io.File {
+pub fn tryAcquire(io: Io, lock_path: []const u8, mode: Io.File.Lock) !?Io.File {
     while (true) {
         const file = try Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false });
         errdefer file.close(io);
-        if (!try file.tryLock(io, .exclusive)) {
+        if (!try file.tryLock(io, mode)) {
             file.close(io);
             return null;
         }
@@ -30,6 +32,12 @@ fn isStillAt(io: Io, file: Io.File, path: []const u8) !bool {
         else => return err,
     };
     return ours.inode == there.inode;
+}
+
+/// Turn a lock we hold alone into a shared one, so others can join.
+/// False when another process took the lock in between. We hold nothing then.
+pub fn share(io: Io, file: Io.File) !bool {
+    return file.tryLock(io, .shared);
 }
 
 /// Give the lock back. The OS also drops it when mcc exits or crashes.

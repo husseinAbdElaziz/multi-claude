@@ -136,11 +136,12 @@ pub fn isShared(ctx: Context, name: []const u8) !bool {
     return manifest.shared;
 }
 
-/// Take the profile's run lock. Null when another mcc holds it.
+/// Take the profile's lock. A run takes it `.shared`, a delete `.exclusive`.
+/// Null when another mcc holds it and ours does not fit next to it.
 /// Give it back with `lock.release`.
-pub fn tryLock(ctx: Context, name: []const u8) !?Io.File {
+pub fn tryLock(ctx: Context, name: []const u8, mode: Io.File.Lock) !?Io.File {
     const path = try ctx.paths.lockPath(ctx.arena, name);
-    return lock.tryAcquire(ctx.io, path) catch |err| switch (err) {
+    return lock.tryAcquire(ctx.io, path, mode) catch |err| switch (err) {
         // It was there a moment ago. Another mcc deleted it just now.
         error.FileNotFound => failMissing(ctx, name, &.{}),
         else => ctx.fail("could not lock profile '{s}': {t}", .{ name, err }),
@@ -224,7 +225,7 @@ pub fn delete(ctx: Context, name: []const u8) !void {
 
     {
         // A running claude still writes here. Do not delete the dir under it.
-        const held = try tryLock(ctx, name) orelse
+        const held = try tryLock(ctx, name, .exclusive) orelse
             return ctx.fail("profile '{s}' is running, close it first", .{name});
         // The lock file is closed before it is removed below: a network disk cannot remove an open file.
         defer lock.release(ctx.io, held);

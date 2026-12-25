@@ -58,11 +58,16 @@ pub fn run(ctx: Context, assume_yes: bool) !void {
         }
     }
 
-    if (!assume_yes and !prompt.confirm(ctx.io, "Continue?")) {
-        ctx.log.info("uninstall cancelled", .{});
-        return;
+    if (!assume_yes) {
+        // The question can stay open for a long time. Do not hold the profiles that long:
+        // a run that finds its profile held for so long takes us for an old mcc, and starts.
+        locks.release(ctx.io);
+        if (!prompt.confirm(ctx.io, "Continue?")) {
+            ctx.log.info("uninstall cancelled", .{});
+            return;
+        }
     }
-    // The question can stay open for a long time. Lock the profiles that were made meanwhile.
+    // Lock the profiles for the removal. Also the ones that were made meanwhile.
     try locks.takeNew(ctx);
 
     var failed = false;
@@ -108,7 +113,7 @@ pub fn run(ctx: Context, assume_yes: bool) !void {
     ctx.log.info("mcc uninstalled.", .{});
 }
 
-/// The run locks of the profiles. We keep them until the end.
+/// The locks of the profiles, held alone: no profile can start while we have them.
 const Locks = struct {
     files: std.ArrayList(Io.File) = .empty,
     /// The profile dirs we hold, by their real path.
@@ -125,7 +130,7 @@ const Locks = struct {
             }
             const lock_path = try ctx.paths.lockPath(ctx.arena, name);
             // A dir we cannot lock is one that no claude runs in either.
-            const held = lock.tryAcquire(ctx.io, lock_path) catch continue orelse
+            const held = lock.tryAcquire(ctx.io, lock_path, .exclusive) catch continue orelse
                 return ctx.fail("profile '{s}' is running. Close it first, then run the uninstall again", .{name});
             try self.files.append(ctx.arena, held);
             try self.dirs.append(ctx.arena, real);
@@ -136,6 +141,7 @@ const Locks = struct {
     fn release(self: *Locks, io: Io) void {
         for (self.files.items) |file| lock.release(io, file);
         self.files.clearRetainingCapacity();
+        self.dirs.clearRetainingCapacity();
     }
 };
 

@@ -13,6 +13,7 @@ or:            python3 tests/smoke/smoke.py <path to mcc> [-v]
 mcc sends every model that the profile's provider does not serve to Anthropic.
 In here that is never the real API: see `NOWHERE`.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -720,19 +721,36 @@ def test_run_lock():
     box = Sandbox("lock")
     box.new_profiles("plain")
 
+    link = box.profile_path("plain", "config", "settings.json")
     first = box.start("plain", case="hold")
     try:
         check("lock: the first run starts claude", wait_for(box.record + ".started"))
+        made = os.lstat(link).st_ino
         r = box.run("plain")
-        check("lock: a second run of the same profile is refused", r.code == 1 and "already running" in r.err and r.claude is None, r)
+        check("lock: a second run of the same profile starts too, with no warning", r.code == 0 and r.claude is not None and r.err == "", r)
+        check("lock: the second run leaves the links alone that the first one uses", os.lstat(link).st_ino == made)
         r = box.run("delete", "plain")
         check("lock: a running profile cannot be deleted", r.code == 1 and "is running" in r.err and os.path.isdir(box.profile_path("plain")), r)
     finally:
         write(box.record + ".release", "")
     check("lock: the first run ends normally", first.wait(timeout=40) == 0)
-
     r = box.run("plain")
-    check("lock: the profile runs again afterwards", r.code == 0 and r.claude is not None, r)
+    check("lock: the next run alone remakes the links", r.code == 0 and os.lstat(link).st_ino != made, r)
+
+    # mcc 0.7.0 and older hold the lock alone for a whole run.
+    old_mcc = os.open(box.profile_path("plain", "run.lock"), os.O_RDWR)
+    try:
+        fcntl.flock(old_mcc, fcntl.LOCK_EX)
+        r = box.run("plain")
+        check("lock: a profile that an older mcc runs starts too, with a warning", r.code == 0 and r.claude is not None and "older mcc" in r.err, r)
+        r = box.run("delete", "plain")
+        check("lock: a profile that an older mcc runs cannot be deleted", r.code == 1 and "is running" in r.err and os.path.isdir(box.profile_path("plain")), r)
+    finally:
+        os.close(old_mcc)
+    r = box.run("plain")
+    check("lock: the profile runs again afterwards, with no warning", r.code == 0 and r.claude is not None and r.err == "", r)
+    r = box.run("delete", "plain")
+    check("lock: a profile that no longer runs can be deleted", r.code == 0 and not os.path.lexists(box.profile_path("plain")), r)
 
 
 def proxy_pids(box):

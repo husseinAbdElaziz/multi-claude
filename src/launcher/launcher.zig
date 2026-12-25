@@ -82,14 +82,7 @@ fn runClaude(ctx: Context, profile_name: ?[]const u8, claude_args: []const []con
 
     if (profile_name) |name| {
         try profile.requireExisting(ctx, name);
-        // Lock before touching the config dir.
-        // Two runs of one profile would mix their sessions and history.
-        lock_file = try profile.tryLock(ctx, name) orelse
-            return ctx.fail("profile '{s}' is already running", .{name});
-        const shared = profile.isShared(ctx, name) catch |err|
-            return ctx.fail("could not read the manifest of profile '{s}' ({t})", .{ name, err });
-        composer.compose(ctx, name, shared) catch |err|
-            return ctx.fail("could not prepare the config dir of profile '{s}' ({t})", .{ name, err });
+        lock_file = try lockForRun(ctx, name);
         try setForClaude(&env, "CLAUDE_CONFIG_DIR", try ctx.paths.profileConfigDir(ctx.arena, name));
     } else if (env.get("CLAUDE_CONFIG_DIR")) |inherited| {
         // Still a profile dir: we are inside a session of an older mcc, which did not
@@ -127,6 +120,48 @@ fn runClaude(ctx: Context, profile_name: ?[]const u8, claude_args: []const []con
     proc.setForegroundChild(claude.id);
     defer proc.setForegroundChild(null);
     return proc.waitForeground(&claude);
+}
+
+/// How often we try to get the lock of a profile, and the wait between two tries.
+/// A run that starts, or a delete, holds the lock alone for a moment only.
+const lock_tries = 20;
+const lock_wait_ms = 25;
+
+/// Take the lock of a profile for this run, and make its config dir ready.
+/// Many runs of one profile share the lock. Returns null when we run without it.
+fn lockForRun(ctx: Context, name: []const u8) !?Io.File {
+    for (0..lock_tries) |_| {
+        if (try profile.tryLock(ctx, name, .exclusive)) |file| {
+            // Nobody runs this profile. Prepare its config dir, then let other runs in.
+            errdefer lock.release(ctx.io, file);
+            try prepare(ctx, name, .compose);
+            if (try lock.share(ctx.io, file)) return file;
+            // Another mcc took the lock in between. Start over.
+            lock.release(ctx.io, file);
+            continue;
+        }
+        if (try profile.tryLock(ctx, name, .shared)) |file| {
+            // The profile runs already. A claude uses its config dir, so we leave the links alone.
+            errdefer lock.release(ctx.io, file);
+            try prepare(ctx, name, .keep);
+            return file;
+        }
+        try ctx.io.sleep(.fromMilliseconds(lock_wait_ms), .awake);
+    }
+    // Still held alone. Only mcc 0.7.0 and older do that for a whole run.
+    try prepare(ctx, name, .keep);
+    ctx.log.warn("profile '{s}' is open in an older mcc, which keeps the lock for itself. " ++
+        "Starting anyway, without the lock. Close that session to stop this warning", .{name});
+    return null;
+}
+
+/// Check the profile's manifest. With `.compose`, also make the links in its config dir.
+fn prepare(ctx: Context, name: []const u8, links: enum { compose, keep }) !void {
+    const shared = profile.isShared(ctx, name) catch |err|
+        return ctx.fail("could not read the manifest of profile '{s}' ({t})", .{ name, err });
+    if (links == .keep) return;
+    composer.compose(ctx, name, shared) catch |err|
+        return ctx.fail("could not prepare the config dir of profile '{s}' ({t})", .{ name, err });
 }
 
 /// True when the `settings.json` in `config_dir` sets `name` in its "env" block.

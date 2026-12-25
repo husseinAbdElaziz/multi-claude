@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-25
+
+### Fixed
+
+- One profile can run in more than one terminal.
+
+### Changed
+
+- A second run of a profile leaves the links in its config dir alone. Only the first run remakes them.
+- `mcc uninstall` no longer holds the profiles while its question is open. A profile that is started meanwhile stops the uninstall.
+
 ## [0.7.0] - 2026-12-25
 
 mcc is stricter now. Where it used to guess or stay quiet, it stops and says why.
